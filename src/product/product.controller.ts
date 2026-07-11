@@ -16,7 +16,7 @@ import { CreateProductDto } from './dto/createProduct.dto';
 import { ProductService } from './product.service';
 import { GetProductsDto } from './dto/getProducts.dto';
 import { EditProductDto } from './dto/editProduct.dto';
-import { CacheInterceptor } from '@nestjs/cache-manager';
+import { CacheInterceptor } from '../cache/cache.interceptor';
 
 @Controller('product')
 export class ProductController {

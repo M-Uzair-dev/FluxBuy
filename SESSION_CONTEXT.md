@@ -119,16 +119,32 @@ NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teache
 ### Product & Payment — domain phase, in progress
 - Design doc: `docs/superpowers/specs/2026-06-15-drop-purchase-flow-design.md` — Product/Order entities, idempotency (two layers), naive buy-flow (Tx1 reserve stock + create order -> await payment outside any transaction -> Tx2 finalize), "payment limbo"/timeout reconciliation concept (deferred — needs Redis-backed retry/idempotency cache)
 - `PaymentService` (`src/payment/payment.service.ts`) — mock payment, `chargeCard(cardNumber, cvc, expireDate, idempotencyKey)`, 20% random failure rate + auto-fail on expired card, 1-4s delay applied to both success and failure, returns `boolean`
-- **Known bug to fix first thing next session**: `src/payment/payment.module.ts` has `providers: [PaymentModule]` / `exports: [PaymentModule]` — should be `PaymentService`. As written, `PaymentService` isn't actually provided/exported, so OrderModule won't be able to inject it.
+- `PaymentModule` — fixed, `providers`/`exports` correctly list `PaymentService` now (was previously listing `PaymentModule` itself, a bug)
 - `ProductService` (`src/product/product.service.ts`):
   - `addProduct` — validates `dropTime` must be in the future (`BadRequestException` otherwise)
   - `getProducts` — cursor-based pagination (`take: pageSize+1`, pop last item to compute `hasNextPage`/`nextCursor`), `orderBy: createdAt desc`, includes `user: { name, pfp }`
   - `getProductById` — includes `user: { name, pfp }`
   - `editProduct` — ownership check (`ForbiddenException` if not owner), only `name`/`description`/`imageUrl` updatable
-- Routes (`src/product/product.controller.ts`): `POST /product/new` (JwtGuard), `GET /product/` (public, paginated via `GetProductsDto`, `@UseInterceptors(CacheInterceptor)`), `GET /product/:id` (public, `@UseInterceptors(CacheInterceptor)`), `PATCH /product/:id` (JwtGuard, `EditProductDto`)
+- Routes (`src/product/product.controller.ts`): `POST /product/new` (JwtGuard), `GET /product/` (public, paginated via `GetProductsDto`, `@UseInterceptors(CacheInterceptor)` — custom one now, see below), `GET /product/:id` (public, same custom `CacheInterceptor`), `PATCH /product/:id` (JwtGuard, `EditProductDto`)
 - DTOs reviewed/fixed: `CreateProductDto` (`@Type(() => Date)` + `@IsDate()` on `dropTime`), `GetProductsDto` (`@Type(() => Number)` + `@IsNumber()` on `limit`), `EditProductDto` (`@IsUrl()` on `imageUrl`, `@IsNotEmpty()` on `name`)
 - **Product immutability rule** (agreed): `price`, `quantity`, `dropTime` are frozen forever at creation — never editable. `name`/`description`/`imageUrl` are always editable, drop status irrelevant. `GET /product/` lists ALL products regardless of drop status; frontend shows a countdown timer for not-yet-dropped products.
-- Caching: `@UseInterceptors(CacheInterceptor)` from `@nestjs/cache-manager` currently sits on both `GET /product/` and `GET /product/:id`, backed by the global `CacheModule.registerAsync` (Redis store, `ttl: 60000`) in `app.module.ts`. **To be replaced** — see Next Session Plan.
+
+### Custom Cache Interceptor — COMPLETE, built and verified this session
+`src/cache/cache.interceptor.ts` — Redis-backed, replaces `@nestjs/cache-manager`'s `CacheInterceptor` on `GET /product/` and `GET /product/:id`. The old `CacheModule` registration was removed from `app.module.ts`; `@nestjs/cache-manager`/`cache-manager-redis-yet` packages are now unused in the codebase but still in `package.json` (not yet uninstalled).
+
+- **Cache key**: `<ControllerClass.name>:<req.path>:<route-param-value>` + `|key:value` for each sorted query param. Built from `context.getClass().name` (not the raw class object — that was a bug, fixed) and `Object.values(req.params)` (not `Object.keys` — also a bug, fixed, since `Object.keys` returns param *names* like `"id"`, not the actual value, which collapsed every `/product/:id` onto one shared key).
+- **Cold-miss path** (no cache entry at all): atomic `SET 'lock'+cacheKey <uuid> NX EX 4` to acquire; on success, a watchdog `setInterval` (every 250ms) renews the lock via an ownership-checked Lua script (`extendLua`) so a short TTL survives slow-but-alive work without expiring mid-regeneration; `next.handle()` is piped through `timeout(10000)` so a genuinely hung call still eventually errors out; `tap({ next, error })` handles both outcomes — writes `{ staleAt, data }` to Redis with `EX <hard-ttl-seconds>` and releases the lock via an ownership-checked atomic Lua script (`deletionLua`, GET+compare+DEL as one op) either way. Waiters who don't get the lock retry with exponential backoff + jitter (100ms base, ×2 factor, 6 retries, 0-100ms jitter), re-checking the cache each attempt; if all retries exhaust, they fail open and call `next.handle()` themselves.
+- **Stale-while-revalidate path** (entry exists but past `staleAt`): returns the stale value to the caller immediately (nobody waits), and separately tries to acquire a distinct `'stale-lock'+cacheKey`. Whoever wins it triggers `next.handle()` via `.subscribe()` (not `return`ed — Observables are lazy/cold, so `.subscribe()` is what actually starts it running in the background) with the same watchdog/timeout/atomic-release pattern as the cold-miss path, writing the refreshed value and releasing `'stale-lock'` when done. Losers just serve the stale copy they already have — no lock, no wait, since they already have something valid to return.
+- **Resilience**: entire gating section (cache lookup, both lock acquisitions, retry loop) wrapped in try/catch — falls back to `next.handle()` directly if Redis itself is unavailable rather than 500ing every cached route. Both `tap` write-paths independently wrapped in try/catch too (write-side Redis failures are logged and swallowed, not propagated, since nothing is waiting on them).
+- **Verified, not just inferred**: temporarily enabled Prisma query logging (`log: ['query']` in `PrismaService`) and ran a 200-concurrent-request burst against a product that had never been cached — the query log showed **exactly one** DB query for it, confirming the lock genuinely collapses a stampede into a single regeneration.
+- **Known gaps, not yet built**:
+  - No explicit invalidation-on-write yet — freshness relies entirely on `staleTTL` (10 min) / hard TTL (15 min). `moduleName` being the first segment of the cache key is deliberate prep for this: a future `SCAN MATCH <ControllerName>*` + bulk delete, triggered from `ProductService.editProduct`, would invalidate everything for that controller at once (over-invalidates individual products, but that's an accepted tradeoff — the lock/watchdog machinery already makes a burst of post-invalidation misses cheap).
+  - Single-Redis-instance lock only (no Redlock-style multi-node quorum) — accepted, documented limitation for a learning project, not something being solved here.
+
+### Testing tooling
+- `scripts/cache-test.js` — clears the DB via Prisma directly (`deleteMany` in FK-safe order: Order → Token → Product → User), signs up a throwaway user, seeds 5 products, times cold-vs-warm hits on both list and single-product routes, and runs a `loadTest(label, path, concurrency)` helper that fires N concurrent requests and reports success/throttled(429)/error counts plus latency stats (min/median/p95/max/avg) and throughput. Concurrency is a CLI arg (`node --env-file=.env scripts/cache-test.js 500`, defaults to 200).
+- **Known gap in the script**: `clearDb()` only wipes Postgres, not Redis — cached entries (especially the list endpoint, whose cache key has no query params and is therefore identical across every run) persist across repeated script executions. This produced a misleadingly flat "cold: 9ms, warm: 8ms" list result in one run — it was never actually cold, just still warm from an earlier run. Worth having the script `FLUSHDB` (or delete matching keys) at the top too, for genuinely clean runs.
+- Two changes were temporarily made for this session's stress test (throttle limit bumped to `1_000_000`, Prisma `log: ['query']` enabled) — both have been reverted back to normal (`100`/min throttle, no query logging).
 
 ## Prisma Schema
 
@@ -140,6 +156,15 @@ NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teache
 ### Token model
 - `id`, `tokenHash`, `expiresAt`, `type`, `userId` (FK to User)
 - `type`: enum `REFRESH_TOKEN | RESET_TOKEN | VERIFICATION_TOKEN`
+
+### Product model
+- `id`, `name`, `imageUrl?`, `description?`, `price` (Int), `quantity` (Int), `dropTime` (DateTime)
+- `userId` (FK to User), `orders Order[]`
+
+### Order model
+- `id`, `quantity` (Int), `totalAmount` (Int), `status` (enum `orderStatus`, default `PENDING`)
+- `productId` (FK to Product), `userId` (FK to User)
+- `orderStatus`: enum `PENDING | PAID | FAILED`
 
 ## File Structure
 ```
@@ -190,26 +215,40 @@ src/
     PrismaExceptionFilter.ts
   decorators/
     currentUser.decorator.ts
+  product/
+    dto/createProduct.dto.ts
+    dto/getProducts.dto.ts
+    dto/editProduct.dto.ts
+    product.controller.ts
+    product.service.ts
+    product.module.ts
+  payment/
+    payment.service.ts
+    payment.module.ts
+  cache/
+    cache.interceptor.ts
   main.ts
   app.module.ts
 scripts/
   signup-flood.js
+  cache-test.js
 ```
 
 ## Next Session Plan
-**Auth phase is done.** Moving to the core FluxBuy domain: drop-based flash-sale marketplace (see project memory `project-fluxbuy-concept` for full pitch — products with quantity + scheduled drop time, everyone can buy the instant it goes live, fake/flaky payment service, stress-tested with simulated mass concurrency).
+**Cache interceptor is done and verified.** This session built and hardened the custom Redis-backed `CacheInterceptor` from scratch (see above) — distributed lock with ownership-checked atomic acquire/release, watchdog renewal, `timeout()`-guarded regeneration, exponential backoff with jitter for waiters, and correct stale-while-revalidate. Verified under a 200-concurrent load test via Prisma query logging: a stampede on a never-before-cached product collapsed into exactly one DB query.
 
-Approach for this phase, as agreed:
-1. **Brainstorm** the data model and buy-flow design (Product, Drop, Order, Payment/Reservation entities; how stock decrement + payment limbo will work)
-2. **Get concepts clear** — concurrency control options (pessimistic row locks vs optimistic concurrency vs atomic SQL decrement), stock reservation, idempotency, payment state machine
-3. **Build a naive version first** (no special concurrency handling — deliberately)
-4. **Break it** — stress test with concurrent requests (signup-flood.js style) to surface overselling/race conditions
-5. **Reinforce it** — apply the proper concurrency/idempotency fixes and re-test
+Plan for next session, in order:
+1. **Order module** — the actual core of FluxBuy, and the reason the cache detour happened at all (same "many requests, one shared resource" shape). `POST /products/:id/buy`: Tx1 (reserve stock + create `PENDING` order) -> await `PaymentService.chargeCard` outside any transaction -> Tx2 (finalize order status to `PAID`/`FAILED`, restore stock on failure)
+2. **Manual testing** — happy path + forced-failure path (temporarily bump `PaymentService`'s failure rate to 100%)
+3. **Concurrent stress test** — extend `scripts/cache-test.js`'s `loadTest` pattern (or a new script) hammering the buy endpoint to surface the overselling bug, then a follow-up "reinforce" pass to fix it
 
 Optional/low-priority leftovers (not blocking, pick up opportunistically):
 - Remove dead `Redirect` import from `@nestjs/common` in `auth.service.ts`
-- `createGoogleUser` doesn't set `loginType: 'GOOGLE'` (defaults to `LOCAL`) — cosmetic inconsistency
 - Login alerts via email (new login from unknown device/location)
+- `getSingpeProduct` method name typo in `product.controller.ts` (cosmetic)
+- Wire up explicit cache invalidation on `editProduct` using the `moduleName`-prefix `SCAN` approach (deferred — TTL-only freshness is fine for now)
+- Fix `scripts/cache-test.js`'s `clearDb()` to also flush Redis, not just Postgres, for genuinely clean cold-cache runs
+- Uninstall now-unused `@nestjs/cache-manager` / `cache-manager-redis-yet` packages from `package.json`
 
 ## Key Decisions & Notes
 - Verification/reset tokens: raw `randomBytes(32)` stored as SHA-256 hash in DB (not JWT)
@@ -227,3 +266,21 @@ Optional/low-priority leftovers (not blocking, pick up opportunistically):
 - **One-time-code token handoff** (OAuth best practice over putting tokens in query string/fragment): callback generates `randomUUID()`, stores `{ accessToken, refreshToken }` in Redis as `tokens-uid-<uid>` with `EX 60`, redirects browser to `FRONTEND_URL/auth/google/:uid`; frontend calls `GET /auth/tokens/:uid` which does get+del (one-time use) and returns the token pair as JSON
 - **Argon2id over bcrypt**: switched for security (memory-hardness vs GPU cracking), NOT for throughput — Argon2 has the same libuv-threadpool throughput ceiling as bcrypt. `argon2.verify(hash, plain)` — hash argument first (opposite of bcrypt's `compare(plain, hash)`). No migration needed (local/learning DB, no real users to preserve).
 - **`@nestjs/throttler` requires two pieces**: `ThrottlerModule.forRoot(...)` only configures limits — `@Throttle()` decorators are inert metadata unless `ThrottlerGuard` is also registered globally via `{ provide: APP_GUARD, useClass: ThrottlerGuard }` in `AppModule` providers. Default storage is in-memory (fine for single instance; would need Redis-backed storage for multi-instance). Fixed-window algorithm deemed sufficient for auth abuse protection — sliding window would require a custom `ThrottlerStorage` implementation (guard logic stays the same; storage layer owns the algorithm), not a custom guard.
+- **NestJS `CacheInterceptor` (`@nestjs/cache-manager`) is a dumb TTL cache**: default `trackBy()` uses `httpAdapter.getRequestUrl(request)` — the full path + query string — as the cache key, and only for GET requests (`trackBy` returns `undefined` for everything else, so POST/PATCH are never cached). Expiry is the *only* eviction mechanism: no write-driven invalidation, no stampede protection, no SWR, no locks, no retries/backoff. Fine for low-traffic reads where staleness for N seconds is acceptable; not fine once you care about thundering-herd on cache-miss.
+- **Distributed lock fundamentals (for the custom cache interceptor we're about to build)**:
+  - *Acquire* must be one atomic command — `SET key <uuid> NX EX <ttl>`. Two separate "check if locked" + "set lock" calls recreates the same check-then-act race as overselling.
+  - *Release* must be ownership-checked AND atomic — "delete `key` only if its value is still my `<uuid>`" via a Lua script (GET+compare+DEL as one op). A blind `DEL` can delete a *different* process's lock if your TTL expired before you finished and someone else acquired it in the meantime.
+  - *Lock renewal* ("watchdog" pattern, used by Redlock/BullMQ): periodically re-extend the TTL (also ownership-checked, same Lua-script shape) while work is still running. Lets you use a short TTL (fast recovery if the holder crashes) without it expiring mid-work for healthy long-running work. The renewal timer **must** be cleared on every exit path (success and error) — a forgotten `clearInterval` becomes a zombie that either silently no-ops forever (if ownership-checked) or keeps stealing the lock from future legitimate holders (if not).
+  - *Waiters* (lock-not-acquired) need backoff **with jitter** — synchronized retry intervals across many waiters just recreate the stampede at each retry tick.
+  - *Stale fallback* needs a cold-cache branch: if no stale value exists yet (first-ever request), there's nothing to serve — fall through to hitting the DB directly instead of waiting on the lock.
+  - Known theoretical gap (Martin Kleppmann's Redlock critique): if a renewal tick is delayed past the TTL (GC pause, blocked event loop), the lock can be silently lost mid-work. Acceptable as a "know it exists" footnote for a single-Redis-instance learning project — not something we're solving here.
+- **Cache invalidation strategy decided**: "burn the whole shelf" (shared prefix tag + bulk `SCAN` delete) over a reverse-index (per-product → which cache keys reference it). The reverse-index is more precise but needs bookkeeping in both directions — page→products embedded at cache-time is free, but products→pages requires N extra writes per cached page and has no automatic cleanup when a page's TTL expires (stale references pile up forever). The shared-prefix approach over-invalidates (editing one product busts every cached page for that controller) but that's an accepted cost specifically because the stampede-protection lock already makes a burst of post-invalidation misses cheap — not something worth solving precisely for this project.
+- **RxJS Observables are lazy/cold, unlike Promises**: a `Promise`'s executor runs immediately on construction; an `Observable` built via `next.handle().pipe(...)` does nothing at all until something subscribes to it. Returning it from `intercept()` lets Nest subscribe on your behalf; for a background/non-blocking trigger, you must call `.subscribe()` yourself — building the pipeline and never subscribing/returning it is a silent no-op.
+- **`tap()` accepts an object form** — `tap({ next: (v) => {...}, error: (err) => {...} })` — instead of a single function, letting one operator handle both the success and failure paths of the same Observable (needed so `error` can also run cleanup like `clearInterval` + lock release).
+- **RxJS `timeout()` vs a raw `setTimeout`**: `timeout()` is subscribed to the same source doing the work, so it only errors if nothing has emitted by the deadline — if the source finishes first, it does nothing, no manual cancellation needed. A standalone `setTimeout` has no awareness of the work's state and fires unconditionally at its deadline regardless of whether the work already finished; an earlier draft used one to "safety-release" the lock and it directly undermined the watchdog it was paired with (deleting a lock the watchdog was still actively, legitimately renewing). Replaced with `timeout()` piped into the same `next.handle()` call.
+- **ioredis's `.set()` takes positional Redis-command-style args**, not an options object — `redis.set(key, value, 'EX', seconds, 'NX')`, mirroring the raw `SET key value [EX seconds] [NX]` command grammar. An options-object form like `{ EX: seconds }` is node-redis v4's API, not ioredis's, and passing one to ioredis silently does nothing useful.
+- **Redis Lua scripting via `EVAL`**: `KEYS[]` and `ARGV[]` are separated because Redis Cluster needs to know upfront which arguments are key names (for slot/shard routing) versus incidental data — the `numkeys` argument to `EVAL`/`.eval()` declares how many of the following arguments are keys before the rest fall into `ARGV`.
+- **Prisma 7 with `@prisma/adapter-pg` requires `new PrismaClient({ adapter })`** — a bare `new PrismaClient()` throws `PrismaClientInitializationError` now, since the datasource has no `url` in `schema.prisma` and connects via the driver adapter instead.
+- **Load-testing gotchas learned from `scripts/cache-test.js`**:
+  - The global `ThrottlerGuard` (100 req/min, tracked by client IP) applies to `/product/*` too, since `ProductController` has no `@Throttle()` override — any real burst test needs to either account for 429s or temporarily raise the limit (as done this session).
+  - Node's own per-request overhead (event-loop contention parsing/routing many simultaneous connections) is real and shows up even on pure cache-hit paths with zero DB/lock involvement — at 200 concurrent requests, a trivial Redis-only read took 170-300ms versus ~8ms for one sequential request. This inflates the apparent cost of the lock/backoff path too, so raw latency numbers alone don't prove or disprove whether the lock is working — only counting actual DB hits (via query logging) does.
