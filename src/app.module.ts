@@ -3,18 +3,19 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { AuthModule } from './auth/auth.module';
 import { UserModule } from './user/user.module';
-import { PrismaModule } from './prisma/prisma.module';
+import { PrismaModule } from './common/prisma/prisma.module';
 import { ConfigModule } from '@nestjs/config';
-import { RedisModule } from './redis/redis.module';
+import { RedisModule } from './common/redis/redis.module';
 import { BullModule } from '@nestjs/bullmq';
-import { EmailWorkerModule } from './workers/emailWorkers/email.module';
+import { EmailWorkerModule } from './common/workers/emailWorkers/email.module';
 import { BullBoardModule } from '@bull-board/nestjs';
 import { ExpressAdapter } from '@bull-board/express';
 import { ScheduleModule } from '@nestjs/schedule';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
-import { ThrottlerStorageRedisService } from '@nest-lab/throttler-storage-redis';
 import { ProductModule } from './product/product.module';
+import { OrderModule } from './order/order.module';
+import { GuardModule } from './common/guards/guard.module';
+import { RateLimitGuard } from './common/guards/rateLimit.guard';
 
 @Module({
   imports: [
@@ -25,13 +26,7 @@ import { ProductModule } from './product/product.module';
     BullModule.forRoot({
       connection: { host: 'localhost', port: 6379 },
     }),
-    ThrottlerModule.forRoot({
-      throttlers: [{ name: 'default', ttl: 60_000, limit: 100 }],
-      storage: new ThrottlerStorageRedisService({
-        host: 'localhost',
-        port: 6379,
-      }),
-    }),
+
     EmailWorkerModule,
     PrismaModule,
     AuthModule,
@@ -42,8 +37,16 @@ import { ProductModule } from './product/product.module';
     }),
     ScheduleModule.forRoot(),
     ProductModule,
+    OrderModule,
+    GuardModule,
   ],
   controllers: [AppController],
-  providers: [AppService, { provide: APP_GUARD, useClass: ThrottlerGuard }],
+  providers: [
+    AppService,
+    {
+      provide: APP_GUARD,
+      useClass: RateLimitGuard,
+    },
+  ],
 })
 export class AppModule {}

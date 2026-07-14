@@ -10,13 +10,13 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { JwtGuard } from '../guards/jwt.guard';
-import CurrentUserId from '../decorators/currentUser.decorator';
+import { JwtGuard } from '../common/guards/jwt.guard';
+import CurrentUserId from '../common/decorators/currentUser.decorator';
 import { CreateProductDto } from './dto/createProduct.dto';
 import { ProductService } from './product.service';
 import { GetProductsDto } from './dto/getProducts.dto';
 import { EditProductDto } from './dto/editProduct.dto';
-import { CacheInterceptor } from '../cache/cache.interceptor';
+import { CacheInterceptor } from '../common/cache/cache.interceptor';
 
 @Controller('product')
 export class ProductController {

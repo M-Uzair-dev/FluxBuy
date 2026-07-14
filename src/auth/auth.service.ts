@@ -6,10 +6,10 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { UserService } from '../user/user.service';
-import { TokenService } from '../token/token.service';
+import { TokenService } from '../common/token/token.service';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService } from '../common/prisma/prisma.service';
 import Redis from 'ioredis';
 import { ConfigService } from '@nestjs/config';
 import argon2 from 'argon2';

@@ -1,6 +1,6 @@
 import { Controller, Get, NotFoundException, UseGuards } from '@nestjs/common';
-import { JwtGuard } from '../guards/jwt.guard';
-import CurrentUserId from '../decorators/currentUser.decorator';
+import { JwtGuard } from '../common/guards/jwt.guard';
+import CurrentUserId from '../common/decorators/currentUser.decorator';
 import { UserService } from './user.service';
 
 @Controller('user')

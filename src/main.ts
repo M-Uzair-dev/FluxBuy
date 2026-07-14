@@ -2,9 +2,9 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { BadRequestException, ValidationPipe } from '@nestjs/common';
 import { ValidationError } from 'class-validator';
-import { ResponseInterceptor } from './interceptors/response.interceptor';
-import { GlobalExceptionFilter } from './filters/globalExceptionFilter';
-import { PrismaExceptionFilter } from './filters/PrismaExceptionFilter';
+import { ResponseInterceptor } from './common/interceptors/response.interceptor';
+import { GlobalExceptionFilter } from './common/filters/globalExceptionFilter';
+import { PrismaExceptionFilter } from './common/filters/PrismaExceptionFilter';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);

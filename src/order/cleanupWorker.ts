@@ -1,0 +1,90 @@
+import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
+import { Job, Queue } from 'bullmq';
+import { PrismaService } from '../common/prisma/prisma.service';
+
+@Processor('order-cleanup')
+export class cleanupWorker extends WorkerHost {
+  constructor(
+    @InjectQueue('order-cleanup') private readonly cleanupQueue: Queue,
+    private readonly prisma: PrismaService,
+  ) {
+    super();
+  }
+
+  onModuleInit() {
+    this.cleanupQueue.add(
+      'cleanup-job',
+      {},
+      {
+        repeat: {
+          every: 1000 * 10, // run the worker every 10 seconds
+        },
+      },
+    );
+  }
+  async process(job: Job, token?: string): Promise<any> {
+    const orders = await this.prisma.order.findMany({
+      where: {
+        status: 'PENDING',
+        createdAt: {
+          lt: new Date(Date.now() - 60000),
+        },
+      },
+    });
+
+    console.log('Cleaning up ', orders.length, ' orders.');
+
+    await Promise.all(
+      orders.map(async (order) => {
+        try {
+          return await this.prisma.$transaction(async (tx) => {
+            const payment = await tx.payment.findUnique({
+              where: {
+                orderId: order.id,
+              },
+            });
+            if (payment?.status == 'PAID') {
+              await tx.order.update({
+                where: {
+                  id: order.id,
+                },
+                data: {
+                  status: 'PAID',
+                },
+              });
+            } else {
+              await tx.order.update({
+                where: {
+                  id: order.id,
+                },
+                data: {
+                  status: 'FAILED',
+                },
+              });
+              await tx.product.update({
+                where: {
+                  id: order.productId,
+                },
+                data: {
+                  quantity: {
+                    increment: order.quantity,
+                  },
+                },
+              });
+              await tx.payment.updateMany({
+                where: {
+                  orderId: order.id,
+                },
+                data: {
+                  status: 'FAILED',
+                },
+              });
+            }
+          });
+        } catch (e) {
+          console.error(e);
+        }
+      }),
+    );
+  }
+}

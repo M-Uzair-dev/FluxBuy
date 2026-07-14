@@ -24,6 +24,11 @@ enum orderStatus {
   PAID
   FAILED
 }
+enum paymentStatus {
+  PENDING
+  PAID
+  FAILED
+}
 
 model User {
   id String @id @default(uuid())
@@ -86,7 +91,19 @@ model Order {
 
   userId String
   user User @relation(references: [id], fields: [userId])
+
+  payment Payment?
  
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt()
+}
+
+model Payment {
+  id              String   @id @default(uuid())
+  idempotencyKey  String   @unique
+  status paymentStatus @default(PENDING) 
+  amount          Decimal
+  orderId String @unique
+  Order Order @relation(references: [id], fields: [orderId])
+  createdAt       DateTime @default(now())
 }

@@ -1,7 +1,7 @@
 # FluxBuy Backend — Session Context
 
 ## Project
-NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teacher/reviewer role only, no writing code for the user.
+NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teacher/reviewer role only, no writing code for the user (auxiliary tooling/scripts are an exception — those get written directly, see Key Decisions).
 
 ## Teaching Style
 - Explain concepts simply before asking the user to implement
@@ -22,7 +22,7 @@ NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teache
 - `GET /auth/google/callback` — Google redirects here; on success, generates tokens, stores them in Redis under a random `uid` (60s TTL), then 302-redirects the browser to `FRONTEND_URL/auth/google/:uid` via `@Res() res.redirect(...)`
 - `GET /auth/tokens/:uid` — frontend exchanges the `uid` for `{ accessToken, refreshToken }`; Redis key is read with `getdel`-style (get + del) for one-time use, throws `UnauthorizedException` if missing/expired
 - All return `{ user, accessToken, refreshToken }` for auth endpoints (rotate returns just the token pair)
-- Global rate limiting via `@nestjs/throttler`: `ThrottlerGuard` registered as `APP_GUARD` in `AppModule` (after `JwtGuard`), default 100/min app-wide, `AuthController` overridden to 5/min, `/verifyEmail` stricter at 1/min
+- Rate limiting: `@nestjs/throttler` was fully removed this session, replaced with a custom `RateLimitGuard` — see **Rate Limiting** section below. `AuthController` has a class-level `@RateLimit(10, 600_000)` override (10/10min), `forgotPassword` has a stricter method-level `@RateLimit(1, 300_000)` (1/5min, overrides the class-level per Nest's handler-then-class `Reflector` precedence)
 
 ### AuthService
 - `localLogin`, `localSignup`, `verifyEmail`, `forgotPassword`, `resetPassword`, `refreshTokens`, `googleLogin`, `getTokens`
@@ -35,7 +35,7 @@ NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teache
 
 ### Token
 - `TokenService.generateTokens(id)` — generates access token (15m) and refresh token (TTL from env)
-- `TokenService.verifyJwt(token)` — verifies JWT, used by JwtGuard
+- `TokenService.verifyJwt(token)` — verifies JWT, used by `JwtGuard` and (inline, independently) by `RateLimitGuard`
 - `TokenService.generateVerificationToken(userId)` — deletes old VERIFICATION_TOKENs, generates randomBytes(32), stores SHA-256 hash in DB, returns raw token
 - `TokenService.verifyVerificationToken(token, tx)` — hashes token, looks up by hash + type, checks expiry, deletes record, returns userId
 - `TokenService.generateResetToken(userId)` — same pattern as verification token but type RESET_TOKEN, TTL from `PASSWORD_RESET_TOKEN_TTL_SECONDS`
@@ -43,10 +43,11 @@ NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teache
 - `TokenService.rotateTokens(refreshToken)` — verifies JWT, looks up hash + `type: REFRESH_TOKEN`; if not found, calls `deleteAllRefreshTokens(decoded.sub)` (reuse detection — wipes all refresh tokens for that user) and throws; if expired, throws; otherwise deletes the old token + generates new tokens atomically in `prisma.$transaction`
 - `TokenService.deleteAllRefreshTokens(userId)` — `deleteMany` where `type: REFRESH_TOKEN`
 - `TokenService.cleanTokens()` — `@Interval(TOKEN_CLEANUP_CRON_INTERVAL_MS || 600000)`, deletes all `Token` rows (any type) where `expiresAt < now`
-- `generateTokens(id, tx = this.prisma)` — now accepts optional `tx: Prisma.TransactionClient` so rotation can create the new refresh token in the same transaction as the old one's deletion
+- `generateTokens(id, tx = this.prisma)` — accepts optional `tx: Prisma.TransactionClient` so rotation can create the new refresh token in the same transaction as the old one's deletion
 - Access token payload: `{ sub: id, type: 'access' }`
 - Refresh token is hashed with SHA-256 before storing in DB
 - All token methods that mutate accept `tx: Prisma.TransactionClient` — transaction owned by AuthService (or self-managed for `rotateTokens`)
+- `TokenModule` is NOT global — any module needing `TokenService` must import `TokenModule` directly or import `GuardModule` (which re-exports it)
 
 ### User
 - `UserService`: `getUserFromEmail`, `getUserFromEmailWithPassword`, `getUserFromId`, `createLocalUser`, `verifyUserEmail`, `updateUserPassword`, `getUserFromGoogleId`, `updateUsersGoogleId`, `createGoogleUser`
@@ -56,16 +57,19 @@ NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teache
 - `getUserFromGoogleId(googleId)` / `updateUsersGoogleId(userId, googleId)` / `createGoogleUser(name, email, googleId)` — Google OAuth helpers, all omit password; `updateUsersGoogleId` also sets `emailVerified: true`; `createGoogleUser` sets `emailVerified: true` (loginType left at schema default `LOCAL` — known minor inconsistency, not yet fixed)
 - `GET /user/me` — protected route, returns current user
 
+### Folder reorg — everything cross-cutting moved under `src/common/`
+This session, the user moved `guards/`, `interceptors/`, `filters/`, `decorators/`, `cache/`, plus `prisma/`, `redis/`, `email/`, `workers/` all under `src/common/`, using VSCode's move-with-auto-import-update. Verified clean afterward: no stale relative imports anywhere, and `nest-cli.json`'s asset path was already correctly updated to `common/email/templates/**/*`. Domain modules (`auth/`, `user/`, `product/`, `payment/`, `order/`) stayed at `src/` root — the working distinction is "genuinely cross-domain infra" (common/) vs "belongs to one specific domain" (its own top-level folder). See the reconciliation worker below for a case where this distinction mattered (`cleanupWorker` was almost placed under `common/workers/`, but correctly moved into `order/` since it's permanently order-specific).
+
 ### Guards
-- `JwtGuard` — verifies bearer token, calls `tokenService.verifyJwt`, checks `payload.type === 'access'`, sets `req.user = { id: payload.sub }`
-- Lives in `src/guards/jwt.guard.ts`
-- `GuardModule` — imports `TokenModule`, re-exports `TokenModule`, provides + exports `JwtGuard`
-- Any module that needs `JwtGuard` imports `GuardModule`
-- `GoogleAuthGuard` (`src/guards/google.guard.ts`) — `extends AuthGuard('google')`, used on `/auth/google` and `/auth/google/callback`
-- `ThrottlerGuard` — registered globally via `APP_GUARD` in `AppModule` (after `JwtGuard`'s `APP_GUARD` entry)
+- `JwtGuard` (`src/common/guards/jwt.guard.ts`) — verifies bearer token, calls `tokenService.verifyJwt`, checks `payload.type === 'access'`, sets `req.user = { id: payload.sub }`
+- `GuardModule` (`src/common/guards/guard.module.ts`) — imports `TokenModule`, re-exports `TokenModule`, provides + exports `JwtGuard`, `GoogleAuthGuard`, `RateLimitGuard`
+- Any module that needs one of these guards imports `GuardModule`
+- `GoogleAuthGuard` — `extends AuthGuard('google')`, used on `/auth/google` and `/auth/google/callback`
+- `RateLimitGuard` — see **Rate Limiting** section below
 
 ### Decorators
-- `CurrentUserId` param decorator — reads `req.user.id` from request
+- `CurrentUserId` (`src/common/decorators/currentUser.decorator.ts`) — param decorator, reads `req.user.id` from request
+- `RateLimit(limit, windowMs)` (`src/common/decorators/rate-limit.decorator.ts`) — method/class decorator, see **Rate Limiting**
 
 ### Interceptors
 - `ResponseInterceptor` (global) — wraps all success responses: `{ success: true, data: <response> }`
@@ -75,6 +79,7 @@ NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teache
 - `PrismaExceptionFilter` (global) — catches `PrismaClientKnownRequestError`, maps Prisma codes to HTTP responses
 - Registered BEFORE GlobalExceptionFilter so it takes priority
 - Codes handled: P2025 (404), P2002 (409), P2003 (400), P2000 (400)
+- **Known unfixed bug**: `GlobalExceptionFilter` assumes `exception.getResponse()` is always `{ message: string }`. This breaks for exceptions whose response body is a raw string (e.g. Nest's old `ThrottlerException`, before it was removed) or an object with a different shape (e.g. the custom `ValidationPipe` exceptionFactory's `{ success, errors }`). In both cases `data.message` is `undefined`, and `JSON.stringify` silently drops the key entirely — client sees `{"success":false}` with zero information about what went wrong. Not yet fixed; worth doing since it was actively confusing during rate-limiter debugging this session.
 
 ### Validation
 - `ValidationPipe` global with `whitelist: true`, `transform: true`
@@ -88,7 +93,7 @@ NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teache
 - `validate()` extracts `{ googleId, name, email, profileImage }` from the Google profile (`photos[0]?.value` guarded with `?.`) and calls `done(null, ...)` — this becomes `req.user` in the callback route
 - `AuthModule` registers `PassportModule.register({ defaultStrategy: 'google' })` and provides `GoogleStrategy`
 
-### DTOs
+### DTOs (auth)
 - `LoginDto`, `SignupDto` — body
 - `VerifyEmailDto` — query (`@IsString`, `@IsNotEmpty`)
 - `ForgotPasswordDto` — body (`@IsEmail`)
@@ -98,59 +103,91 @@ NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teache
 - `getTokensDto` — param (`uid`), used by `GET /auth/tokens/:uid`
 
 ### Redis
-- `RedisModule` — global, custom provider with token `'REDIS_CLIENT'`, exposes raw `ioredis` instance
+- `RedisModule` (`src/common/redis/redis.module.ts`) — global, custom provider with token `'REDIS_CLIENT'`, exposes raw `ioredis` instance, `new Redis()` with no args (defaults to `localhost:6379`, no explicit config wiring yet — a known gap)
 - Inject with `@Inject('REDIS_CLIENT') private readonly redis: Redis`
-- `CacheModule` also registered globally (cache-manager-redis-yet) for simple key-value caching
-- Both connect to `localhost:6379`
+- `@nestjs/cache-manager` / `cache-manager-redis-yet` packages are unused in the codebase (replaced by the custom `CacheInterceptor`) but still in `package.json` — not yet uninstalled
 
 ### Email / BullMQ
-- `EmailModule` (`src/email/`) — `EmailService` with `sendEmail`, `sendVerificationEmail`, `sendResetEmail`
-- `sendVerificationEmail(token, email, name)` — reads HTML template, replaces `{{verificationUrl}}` and `{{name}}`, sends via nodemailer
-- `sendResetEmail(name, email, token)` — reads HTML template, replaces `{{resetUrl}}` and `{{name}}`, sends via nodemailer
-- Templates at `src/email/templates/` — `verify-email.html`, `reset-password.html`
-- `nest-cli.json` assets: `{ "include": "email/templates/**/*", "outDir": "dist/src/email" }`
+- `EmailModule` (`src/common/email/`) — `EmailService` with `sendEmail`, `sendVerificationEmail`, `sendResetEmail`
+- Templates at `src/common/email/templates/` — `verify-email.html`, `reset-password.html`
+- `nest-cli.json` assets: `{ "include": "common/email/templates/**/*", "outDir": "dist/src/" }`
 - SMTP config via env: `MAIL_HOST`, `MAIL_PORT`, `MAIL_USER`, `MAIL_PASS`, `MAIL_FROM`
 - `FRONTEND_URL` env var used to build links
-- Workers at `src/workers/emailWorkers/` — `email.processor.ts` + `email.module.ts`
+- Workers at `src/common/workers/emailWorkers/` — `email.processor.ts` + `email.module.ts`
 - `EmailProcessor` handles `send-verification` and `send-reset` job names, concurrency 10
 - `BullModule.forRoot` in AppModule with Redis connection
 - Bull Board UI at `/queues` — registered via `@bull-board/nestjs` + `@bull-board/express`
 
-### Product & Payment — domain phase, in progress
-- Design doc: `docs/superpowers/specs/2026-06-15-drop-purchase-flow-design.md` — Product/Order entities, idempotency (two layers), naive buy-flow (Tx1 reserve stock + create order -> await payment outside any transaction -> Tx2 finalize), "payment limbo"/timeout reconciliation concept (deferred — needs Redis-backed retry/idempotency cache)
-- `PaymentService` (`src/payment/payment.service.ts`) — mock payment, `chargeCard(cardNumber, cvc, expireDate, idempotencyKey)`, 20% random failure rate + auto-fail on expired card, 1-4s delay applied to both success and failure, returns `boolean`
-- `PaymentModule` — fixed, `providers`/`exports` correctly list `PaymentService` now (was previously listing `PaymentModule` itself, a bug)
+### Product — COMPLETE
 - `ProductService` (`src/product/product.service.ts`):
   - `addProduct` — validates `dropTime` must be in the future (`BadRequestException` otherwise)
   - `getProducts` — cursor-based pagination (`take: pageSize+1`, pop last item to compute `hasNextPage`/`nextCursor`), `orderBy: createdAt desc`, includes `user: { name, pfp }`
   - `getProductById` — includes `user: { name, pfp }`
   - `editProduct` — ownership check (`ForbiddenException` if not owner), only `name`/`description`/`imageUrl` updatable
-- Routes (`src/product/product.controller.ts`): `POST /product/new` (JwtGuard), `GET /product/` (public, paginated via `GetProductsDto`, `@UseInterceptors(CacheInterceptor)` — custom one now, see below), `GET /product/:id` (public, same custom `CacheInterceptor`), `PATCH /product/:id` (JwtGuard, `EditProductDto`)
-- DTOs reviewed/fixed: `CreateProductDto` (`@Type(() => Date)` + `@IsDate()` on `dropTime`), `GetProductsDto` (`@Type(() => Number)` + `@IsNumber()` on `limit`), `EditProductDto` (`@IsUrl()` on `imageUrl`, `@IsNotEmpty()` on `name`)
-- **Product immutability rule** (agreed): `price`, `quantity`, `dropTime` are frozen forever at creation — never editable. `name`/`description`/`imageUrl` are always editable, drop status irrelevant. `GET /product/` lists ALL products regardless of drop status; frontend shows a countdown timer for not-yet-dropped products.
+- Routes (`src/product/product.controller.ts`): `POST /product/new` (JwtGuard), `GET /product/` (public, paginated via `GetProductsDto`, custom `CacheInterceptor`), `GET /product/:id` (public, same custom `CacheInterceptor`), `PATCH /product/:id` (JwtGuard, `EditProductDto`)
+- **Product immutability rule**: `price`, `quantity`, `dropTime` are frozen forever at creation — never editable. `name`/`description`/`imageUrl` are always editable, drop status irrelevant.
 
-### Custom Cache Interceptor — COMPLETE, built and verified this session
-`src/cache/cache.interceptor.ts` — Redis-backed, replaces `@nestjs/cache-manager`'s `CacheInterceptor` on `GET /product/` and `GET /product/:id`. The old `CacheModule` registration was removed from `app.module.ts`; `@nestjs/cache-manager`/`cache-manager-redis-yet` packages are now unused in the codebase but still in `package.json` (not yet uninstalled).
+### Custom Cache Interceptor — COMPLETE and verified
+`src/common/cache/cache.interceptor.ts` — Redis-backed, replaces `@nestjs/cache-manager`'s `CacheInterceptor` on `GET /product/` and `GET /product/:id`.
 
-- **Cache key**: `<ControllerClass.name>:<req.path>:<route-param-value>` + `|key:value` for each sorted query param. Built from `context.getClass().name` (not the raw class object — that was a bug, fixed) and `Object.values(req.params)` (not `Object.keys` — also a bug, fixed, since `Object.keys` returns param *names* like `"id"`, not the actual value, which collapsed every `/product/:id` onto one shared key).
-- **Cold-miss path** (no cache entry at all): atomic `SET 'lock'+cacheKey <uuid> NX EX 4` to acquire; on success, a watchdog `setInterval` (every 250ms) renews the lock via an ownership-checked Lua script (`extendLua`) so a short TTL survives slow-but-alive work without expiring mid-regeneration; `next.handle()` is piped through `timeout(10000)` so a genuinely hung call still eventually errors out; `tap({ next, error })` handles both outcomes — writes `{ staleAt, data }` to Redis with `EX <hard-ttl-seconds>` and releases the lock via an ownership-checked atomic Lua script (`deletionLua`, GET+compare+DEL as one op) either way. Waiters who don't get the lock retry with exponential backoff + jitter (100ms base, ×2 factor, 6 retries, 0-100ms jitter), re-checking the cache each attempt; if all retries exhaust, they fail open and call `next.handle()` themselves.
-- **Stale-while-revalidate path** (entry exists but past `staleAt`): returns the stale value to the caller immediately (nobody waits), and separately tries to acquire a distinct `'stale-lock'+cacheKey`. Whoever wins it triggers `next.handle()` via `.subscribe()` (not `return`ed — Observables are lazy/cold, so `.subscribe()` is what actually starts it running in the background) with the same watchdog/timeout/atomic-release pattern as the cold-miss path, writing the refreshed value and releasing `'stale-lock'` when done. Losers just serve the stale copy they already have — no lock, no wait, since they already have something valid to return.
-- **Resilience**: entire gating section (cache lookup, both lock acquisitions, retry loop) wrapped in try/catch — falls back to `next.handle()` directly if Redis itself is unavailable rather than 500ing every cached route. Both `tap` write-paths independently wrapped in try/catch too (write-side Redis failures are logged and swallowed, not propagated, since nothing is waiting on them).
-- **Verified, not just inferred**: temporarily enabled Prisma query logging (`log: ['query']` in `PrismaService`) and ran a 200-concurrent-request burst against a product that had never been cached — the query log showed **exactly one** DB query for it, confirming the lock genuinely collapses a stampede into a single regeneration.
-- **Known gaps, not yet built**:
-  - No explicit invalidation-on-write yet — freshness relies entirely on `staleTTL` (10 min) / hard TTL (15 min). `moduleName` being the first segment of the cache key is deliberate prep for this: a future `SCAN MATCH <ControllerName>*` + bulk delete, triggered from `ProductService.editProduct`, would invalidate everything for that controller at once (over-invalidates individual products, but that's an accepted tradeoff — the lock/watchdog machinery already makes a burst of post-invalidation misses cheap).
-  - Single-Redis-instance lock only (no Redlock-style multi-node quorum) — accepted, documented limitation for a learning project, not something being solved here.
+- **Cache key**: `<ControllerClass.name>:<req.path>:<route-param-value>` + `|key:value` for each sorted query param.
+- **Cold-miss path**: atomic `SET 'lock'+cacheKey <uuid> NX EX 4` to acquire; watchdog `setInterval` (every 250ms) renews via ownership-checked Lua; `next.handle()` piped through `timeout(10000)`; `tap({ next, error })` writes `{ staleAt, data }` and releases the lock via ownership-checked atomic Lua either way. Waiters retry with exponential backoff + jitter (100ms base, ×2, 6 retries), failing open to `next.handle()` if retries exhaust.
+- **Stale-while-revalidate path**: serves stale value immediately, separately tries `'stale-lock'+cacheKey`; winner triggers `next.handle()` via `.subscribe()` in the background.
+- **Resilience**: gating logic wrapped in try/catch, falls back to `next.handle()` if Redis is unavailable.
+- **Verified**: 200-concurrent burst against an uncached product produced exactly one DB query (via temporary Prisma query logging).
+- **Known gaps**: no invalidation-on-write yet (TTL-only freshness); single-Redis-instance lock only (no Redlock quorum) — accepted for a learning project.
+
+### Rate Limiting — COMPLETE, custom-built to replace `@nestjs/throttler`
+Built this session specifically as a learning exercise (sliding-window-log algorithm, self-implemented). `@nestjs/throttler` and its `ThrottlerModule`/`ThrottlerGuard` registration were fully removed from `app.module.ts`.
+
+- **`RateLimitGuard`** (`src/common/guards/rateLimit.guard.ts`) — registered globally via `{ provide: APP_GUARD, useClass: RateLimitGuard }` in `AppModule`. Requires `GuardModule` imported into `AppModule` (for `TokenService` — `RedisModule`'s `'REDIS_CLIENT'` is already global so needed no extra import).
+- **Algorithm — sliding window log via Redis sorted sets + one Lua script**: `ZREMRANGEBYSCORE` (trim entries older than the window) → `ZADD` (score = `Date.now()`, member = `randomUUID()`, so concurrent requests never collide onto one entry) → `PEXPIRE` → `ZCARD` (return count), all as one atomic `EVAL` call. If count exceeds the limit, throw `HttpException('Too many requests', HttpStatus.TOO_MANY_REQUESTS)` (no built-in `TooManyRequestsException` exists in `@nestjs/common` — confirmed by checking `node_modules/@nestjs/common/exceptions/`).
+- **Keying — hybrid, decided deliberately**: `req.user?.id` if a valid access token is present, else `req.ip`. Chosen over pure-IP because FluxBuy's core scenario is many legitimate buyers hitting the same drop simultaneously — if they share a network (dorm wifi, office NAT), IP-only limiting would throttle real buyers against each other.
+- **Guard-ordering gotcha that shaped the design**: global guards run before controller/route-scoped guards in Nest, always. This means `RateLimitGuard`, if global, executes *before* `JwtGuard` even on protected routes — so it cannot rely on `req.user` being set. Fix: `RateLimitGuard` decodes the JWT itself (`tokenService.verifyJwt`, wrapped in try/catch, silently falling back to IP on any failure) rather than depending on `JwtGuard` having already run.
+- **`@RateLimit(limit, windowMs)` decorator** (`src/common/decorators/rate-limit.decorator.ts`) — thin wrapper returning `SetMetadata(RATE_LIMIT_KEY, { limit, windowMs })`. Read in the guard via `this.reflector.getAllAndOverride(RATE_LIMIT_KEY, [context.getHandler(), context.getClass()])` — handler-level wins over class-level, matching Nest's own precedence rules for this pattern.
+- **Bugs hit and fixed during the build** (all worth remembering as class-level lessons, not just this-feature lessons):
+  - Decorator forgot to `return SetMetadata(...)` — first just called it and discarded the result, later returned a hardcoded `true` — decorators must return the actual thing produced.
+  - `@UseGuards(RateLimitGuard)` was mistakenly also added on `AuthController` (and again on `forgotPassword`) on top of the already-global registration. Since Nest runs *every* guard in the merged list without deduplicating by class, this caused `canActivate` to run 2x (controller-level) or 3x (method-level) per single real request — each execution independently `ZADD`ing an entry, silently dividing the effective limit by 2 or 3. For `forgotPassword` at `limit: 1`, this meant the *first* legitimate request from any user would always get rejected, permanently. Fix: since the guard is global, no `@UseGuards(RateLimitGuard)` is ever needed anywhere — only `@RateLimit(...)` for overrides.
+  - `limit`/`windowMs` were briefly stored as module-level `let` variables, reassigned per-request inside the singleton guard — a shared-mutable-state race across concurrent requests hitting different routes. Fixed by moving them to a local variable scoped to each `canActivate` call.
+  - Lua script `ARGV` positions were initially mismatched (score/member swapped, one argument short) — fixed by explicitly tracing through what `ZADD key score member` needs positionally.
+
+### Payment — COMPLETE
+- `PaymentService` (`src/payment/payment.service.ts`) — mock payment, `chargeCard(cardNumber, cvc, expireDate, amount, orderId)`, 20% random failure rate + auto-fail on expired card, 1-4s delay, returns `'PAID' | 'FAILED' | 'PENDING'`
+- Uses a real `Payment` table (`idempotencyKey`/`orderId` unique) as its own idempotency layer — a retry with the same `orderId` returns the existing terminal result (`PAID`/`PENDING`) instead of double-charging
+- **Bug fixed this session**: the `catch` block for the `P2002` (duplicate `orderId`) case used to fall through into an unconditional `throw new InternalServerErrorException(...)` regardless of the existing payment's status — meaning a retry after a `FAILED` payment could never actually retry the charge, it just always 500'd. Fixed by properly scoping the throw to an `else` (only for genuinely unexpected errors), letting the `FAILED`-status case fall through to `record = existingPayment` and actually attempt `callPaymentProvider` again.
+- **Important limitation to remember**: this "provider" is not a durable external system — `callPaymentProvider` is a `setTimeout` + `Math.random()` living inside the same Node process. If the process crashes before it resolves, there is no external system to later "ask what happened" — the true outcome is genuinely gone. This shaped the reconciliation worker's design (see below): it can't recover truth for these cases, only apply a conservative default policy.
+
+### Order — COMPLETE, this session's main build
+`src/order/` — the actual core domain FluxBuy exists to exercise (concurrency, atomicity, idempotency under a flaky payment dependency).
+
+- **Design doc**: `docs/superpowers/specs/2026-06-15-drop-purchase-flow-design.md` originally scoped a deliberately naive first pass (non-atomic check-then-decrement, meant to be stress-tested into overselling, then fixed in a separate "reinforce" pass). What actually got built skipped straight to the reinforce-level atomic fix and the `Payment` table the doc had explicitly deferred — the one genuinely-still-open item from the doc (client↔backend idempotency, i.e. double-click/retry creating two separate orders) is what most of this session's work addressed.
+- **Route**: `POST /order/` (`JwtGuard`), body validated via `OrderDto` (`productId`, `quantity` with `@Min(1)`, nested `cardDetails: CardDetailsDto` via `@ValidateNested()` + `@Type(() => CardDetailsDto)`, client-supplied `idempotencyKey: string`).
+- **`OrderService.placeOrder` flow**, in order:
+  1. **Idempotency-key lock** — `redis.set('order:lock:'+idempotencyKey, 1, 'EX', 2, 'NX')`, atomic acquire. If not acquired, another request with the *same* key is already in flight → `pollForRequest(key)`: polls every 500ms for up to 10 retries (~5s), returns the real cached result once available (`JSON.parse`d), or throws after exhausting retries. Sentinel value while in-progress is the literal `1` (poll checks `data !== '1'`, not a string like `'pending'` — this mismatch was an actual bug hit and fixed mid-session).
+  2. **Watchdog**: `setInterval` every 1s re-extends the lock's 2s TTL while work is ongoing; cleared in a single `finally` block covering both success and every error exit path (an earlier draft only cleared it in `catch`, silently leaking the interval on every successful order — the fix was moving cleanup into `finally`, not duplicating it in both branches).
+  3. **DB-level pending-order guard** — `prisma.order.findFirst({ where: { userId, productId, status: 'PENDING' } })`, checked *after* the Redis lock resolves (deliberately — checking this first would incorrectly reject a genuine same-key retry that the lock should have handled via poll-and-return instead). Catches a different case than the lock: a *new* `idempotencyKey` submitted while a *previous, unrelated* attempt for the same product is still unresolved (crashed, or just slow). Non-atomic check-then-act, but accepted as low-stakes since the atomic stock decrement underneath still prevents real overselling regardless. On hit, writes the existing order to the Redis key before returning (so a same-key retry of *this specific* request gets the fast cached path too).
+  4. **Atomic stock reservation** (`orderProduct()` helper, module-level function in `order.service.ts`) — one conditional `tx.product.update` with `where: { id, quantity: { gte: quantity }, dropTime: { lt: new Date() } }` folds existence + stock + drop-time-passed into a single atomic check. On `P2025` (zero rows matched), re-fetches by `id` alone to disambiguate: missing → `NotFoundException`; `dropTime > now` → `BadRequestException` ("hasn't dropped yet"); otherwise → `BadRequestException` ("insufficient quantity"). **Gotcha hit twice this session**: the `dropTime` comparison direction is easy to get backwards (correct is `>` for "still in the future" = not dropped yet) — got inverted once in an early pre-check, fixed, then reintroduced in this disambiguation logic during a refactor, caught and fixed again.
+  5. **Payment call** — `paymentService.chargeCard(...)`, outside any transaction (so a slow/flaky payment call doesn't hold DB locks).
+  6. **Second transaction** — restores stock (`increment`) if `status === 'FAILED'`, then finalizes `order.status` to whatever `chargeCard` returned, unconditionally (an earlier draft only updated status inside the `FAILED` branch, silently leaving successful orders stuck at `PENDING` forever — fixed).
+  7. Final result written to the Redis key (`EX 10`) so late-arriving retries/polls get the real outcome instead of nothing.
+- **Verified under real concurrent load**: `scripts/order-test.js` (50 buyers racing 20 units) — exactly 20 reservations succeeded, 30 correctly rejected with "insufficient quantity", and `initialStock - PAID - PENDING == finalStock` held exactly after failed payments restored their share. No overselling, no stock drift.
+
+### Order Reconciliation Worker — COMPLETE
+`src/order/cleanupWorker.ts` (kept in `order/`, not `common/workers/`, since this logic is permanently order-specific — see folder reorg note above). Addresses the "payment limbo" gap the original design doc named and deferred: a server crash between transaction 1 (stock reserved, order `PENDING`) and transaction 2 leaves a stuck order with no in-process owner left to finish it.
+
+- **BullMQ repeatable job**: `@Processor('order-cleanup')` extends `WorkerHost`; `onModuleInit()` calls `cleanupQueue.add('cleanup-job', {}, { repeat: { every: 10_000 } })` once at startup (BullMQ de-dupes repeatable jobs by config, safe to call every boot). Queue registered via `BullModule.registerQueue({ name: 'order-cleanup' })` in `OrderModule`; the worker class itself must *also* be listed in `OrderModule`'s `providers` — registering the queue alone doesn't register the processor (this was missed once, silently making the whole job dead code).
+- **Policy — conservative default, not true recovery**: since the mock payment provider has no durable memory beyond its own process (see Payment section), the worker can't "ask what really happened" for a payment that never resolved. Instead: `findMany` orders `PENDING` for longer than 60s (comfortably past the payment provider's max possible delay), and for each, check the `Payment` row's status — if `PAID`, finalize the order as `PAID` (handles: payment actually succeeded, crash happened before the second transaction could record it); otherwise (payment `FAILED`, still `PENDING`, or no `Payment` row exists at all), finalize as `FAILED` and restore stock. Also opportunistically flips the `Payment` row to `FAILED` via `updateMany` (safe no-op if no row exists) for debugging consistency, though nothing else currently reads that field for a finalized order.
+- **Concurrency handling for the batch itself**: `Promise.all(orders.map(async (order) => { try { return await this.prisma.$transaction(...) } catch (e) { console.error(e) } }))`. Two distinct bugs were hit getting here, both real lessons: (1) `orders.forEach(...)` with an un-returned `$transaction(...)` call inside — `forEach` discards callback return values entirely regardless of `async`, so nothing was ever actually awaited, and any rejection became an unhandled promise rejection risking a process crash; (2) switching to `Promise.all(orders.map(...))` without `return`ing the transaction call inside the callback has the *identical* bug in a different disguise — `Promise.all` needs the callback to actually hand back a promise. The final fix: `return await` *inside* the `try` so the `catch` genuinely wraps the real async work (per-order errors get caught and logged instead of crashing the batch or escaping as unhandled rejections), while `Promise.all` never short-circuits because each mapped promise always resolves regardless of its own internal outcome.
 
 ### Testing tooling
-- `scripts/cache-test.js` — clears the DB via Prisma directly (`deleteMany` in FK-safe order: Order → Token → Product → User), signs up a throwaway user, seeds 5 products, times cold-vs-warm hits on both list and single-product routes, and runs a `loadTest(label, path, concurrency)` helper that fires N concurrent requests and reports success/throttled(429)/error counts plus latency stats (min/median/p95/max/avg) and throughput. Concurrency is a CLI arg (`node --env-file=.env scripts/cache-test.js 500`, defaults to 200).
-- **Known gap in the script**: `clearDb()` only wipes Postgres, not Redis — cached entries (especially the list endpoint, whose cache key has no query params and is therefore identical across every run) persist across repeated script executions. This produced a misleadingly flat "cold: 9ms, warm: 8ms" list result in one run — it was never actually cold, just still warm from an earlier run. Worth having the script `FLUSHDB` (or delete matching keys) at the top too, for genuinely clean runs.
-- Two changes were temporarily made for this session's stress test (throttle limit bumped to `1_000_000`, Prisma `log: ['query']` enabled) — both have been reverted back to normal (`100`/min throttle, no query logging).
+- `scripts/cache-test.js` — cache stampede load test (200-concurrent burst, cold vs warm timing, throughput stats). Known gap: `clearDb()` doesn't flush Redis, only Postgres, so repeated runs can show misleadingly "already warm" results.
+- `scripts/order-test.js` — order/stock-safety load test: clears DB (`Payment → Order → Token → Product → User`, FK-safe order), signs up N buyers, creates one contested-stock product, waits past its drop time, fires all buyers' `buy(1)` concurrently, then verifies via direct DB read that `initialStock - PAID - PENDING == finalStock` and stock never went negative. Concurrency is a CLI arg (defaults to 50).
+- Both scripts required temporarily bumping `AuthController`'s signup rate limit (was `@Throttle`, now `@RateLimit`) during the run, then reverting it back afterward — a recurring gotcha since signup is the seed step for both scripts and both scripts do many signups quickly.
 
 ## Prisma Schema
 
 ### User model
 - `id`, `name`, `email` (unique), `pfp?`, `bio?`, `password?`, `googleId?`
-- `loginType`: enum `LOCAL | GOOGLE`, default `LOCAL`
 - `emailVerified`: Boolean, default `false`
 
 ### Token model
@@ -163,124 +200,99 @@ NestJS + Prisma (PostgreSQL) backend called FluxBuy. Learning project — teache
 
 ### Order model
 - `id`, `quantity` (Int), `totalAmount` (Int), `status` (enum `orderStatus`, default `PENDING`)
-- `productId` (FK to Product), `userId` (FK to User)
+- `productId` (FK to Product), `userId` (FK to User), `payment Payment?`
 - `orderStatus`: enum `PENDING | PAID | FAILED`
+
+### Payment model (added this session, migration: `20260713072915_added_payment_model`)
+- `id`, `idempotencyKey` (unique), `status` (enum `paymentStatus`, default `PENDING`), `amount` (Decimal), `orderId` (unique FK to Order)
+- `paymentStatus`: enum `PENDING | PAID | FAILED`
 
 ## File Structure
 ```
 src/
   auth/
-    dto/login.dto.ts
-    dto/signup.dto.ts
-    dto/verifyEmail.dto.ts
-    dto/forgotPassword.dto.ts
-    dto/resetPassword.dto.ts
-    dto/resetPasswordQuery.dto.ts
-    dto/refresh.dto.ts
-    dto/getTokens.dto.ts
+    dto/*.dto.ts
     strategies/google.strategy.ts
-    auth.controller.ts
-    auth.service.ts
-    auth.module.ts
+    auth.controller.ts / auth.service.ts / auth.module.ts
   user/
-    user.controller.ts
-    user.service.ts
-    user.module.ts
+    user.controller.ts / user.service.ts / user.module.ts
   token/
-    token.service.ts
-    token.module.ts
-  prisma/
-    prisma.service.ts
-    prisma.module.ts (Global)
-  redis/
-    redis.module.ts (Global, provides 'REDIS_CLIENT')
-  guards/
-    jwt.guard.ts
-    google.guard.ts
-    guard.module.ts
-  email/
-    email.service.ts
-    email.module.ts
-    templates/
-      verify-email.html
-      reset-password.html
-  workers/
-    emailWorkers/
-      email.processor.ts
-      email.module.ts
-  interceptors/
-    response.interceptor.ts
-  filters/
-    globalExceptionFilter.ts
-    PrismaExceptionFilter.ts
-  decorators/
-    currentUser.decorator.ts
+    token.service.ts / token.module.ts
   product/
-    dto/createProduct.dto.ts
-    dto/getProducts.dto.ts
-    dto/editProduct.dto.ts
-    product.controller.ts
-    product.service.ts
-    product.module.ts
+    dto/*.dto.ts
+    product.controller.ts / product.service.ts / product.module.ts
   payment/
-    payment.service.ts
-    payment.module.ts
-  cache/
-    cache.interceptor.ts
+    payment.service.ts / payment.module.ts
+  order/
+    dto/order.dto.ts (OrderDto, CardDetailsDto)
+    order.controller.ts / order.service.ts / order.module.ts
+    cleanupWorker.ts   <- reconciliation worker, kept here (order-specific, not common/)
+  common/
+    prisma/
+      prisma.service.ts / prisma.module.ts (Global)
+    redis/
+      redis.module.ts (Global, provides 'REDIS_CLIENT')
+    guards/
+      jwt.guard.ts / google.guard.ts / rateLimit.guard.ts / guard.module.ts
+    decorators/
+      currentUser.decorator.ts / rate-limit.decorator.ts
+    interceptors/
+      response.interceptor.ts
+    filters/
+      globalExceptionFilter.ts / PrismaExceptionFilter.ts
+    cache/
+      cache.interceptor.ts
+    email/
+      email.service.ts / email.module.ts / templates/*.html
+    workers/
+      emailWorkers/
+        email.processor.ts / email.module.ts
   main.ts
   app.module.ts
 scripts/
-  signup-flood.js
   cache-test.js
+  order-test.js
 ```
 
 ## Next Session Plan
-**Cache interceptor is done and verified.** This session built and hardened the custom Redis-backed `CacheInterceptor` from scratch (see above) — distributed lock with ownership-checked atomic acquire/release, watchdog renewal, `timeout()`-guarded regeneration, exponential backoff with jitter for waiters, and correct stale-while-revalidate. Verified under a 200-concurrent load test via Prisma query logging: a stampede on a never-before-cached product collapsed into exactly one DB query.
+Order module + reconciliation worker are done and verified. Options for next session, roughly in likely priority order:
 
-Plan for next session, in order:
-1. **Order module** — the actual core of FluxBuy, and the reason the cache detour happened at all (same "many requests, one shared resource" shape). `POST /products/:id/buy`: Tx1 (reserve stock + create `PENDING` order) -> await `PaymentService.chargeCard` outside any transaction -> Tx2 (finalize order status to `PAID`/`FAILED`, restore stock on failure)
-2. **Manual testing** — happy path + forced-failure path (temporarily bump `PaymentService`'s failure rate to 100%)
-3. **Concurrent stress test** — extend `scripts/cache-test.js`'s `loadTest` pattern (or a new script) hammering the buy endpoint to surface the overselling bug, then a follow-up "reinforce" pass to fix it
-
-Optional/low-priority leftovers (not blocking, pick up opportunistically):
-- Remove dead `Redirect` import from `@nestjs/common` in `auth.service.ts`
-- Login alerts via email (new login from unknown device/location)
-- `getSingpeProduct` method name typo in `product.controller.ts` (cosmetic)
-- Wire up explicit cache invalidation on `editProduct` using the `moduleName`-prefix `SCAN` approach (deferred — TTL-only freshness is fine for now)
-- Fix `scripts/cache-test.js`'s `clearDb()` to also flush Redis, not just Postgres, for genuinely clean cold-cache runs
-- Uninstall now-unused `@nestjs/cache-manager` / `cache-manager-redis-yet` packages from `package.json`
+1. **`GlobalExceptionFilter`'s message-swallowing bug** — fix the `data.message` assumption to handle a raw-string response body and the custom `ValidationPipe` `{ success, errors }` shape, so error responses stop silently losing their content. Found during rate-limiter debugging, not yet fixed.
+2. **Pick a new "build to learn" primitive**, mirroring how the cache interceptor and rate limiter were each chosen as focused learning exercises. Floated but not yet started: replacing BullMQ with a hand-built Redis-list (`RPUSH`/`BLPOP`) worker queue — flagged as a legitimately interesting distributed-systems exercise (crash-safe delivery needs `BRPOPLPUSH`/`LMOVE` into a processing list, not naive `BLPOP`) but deliberately deferred as its own separate design pass, not bundled into the order work.
+3. **Small cleanups accumulated this session** (low priority, pick up opportunistically):
+   - `cvc: number` on `CardDetailsDto` loses leading zeros — consider `string` instead
+   - `RateLimitGuard` import left unused in `auth.controller.ts` after redundant `@UseGuards` calls were removed
+   - `cleanupWorker` class name is lowercase (`cleanupWorker`), inconsistent with the rest of the codebase's `PascalCase` convention
+   - Uninstall unused `@nestjs/cache-manager` / `cache-manager-redis-yet` packages
+   - `scripts/cache-test.js`'s `clearDb()` doesn't flush Redis
+   - `getSingpeProduct` method name typo in `product.controller.ts` (cosmetic)
+   - Dead `Redirect` import in `auth.service.ts`
+4. **Longer-term, explicitly-accepted gaps** (not blockers, revisit only if the project's goals shift): single-Redis-instance locking everywhere (idempotency lock, cache lock, rate limiter) with no Redlock-style quorum; no automated test suite; no observability/alerting if the reconciliation worker itself silently starts failing; the mock payment provider's fundamental non-durability (no real "ask what happened" is possible, by design).
 
 ## Key Decisions & Notes
 - Verification/reset tokens: raw `randomBytes(32)` stored as SHA-256 hash in DB (not JWT)
-- Transaction ownership pattern: `AuthService` owns `prisma.$transaction`, passes `tx: Prisma.TransactionClient` down to `TokenService` and `UserService`
-- `GuardModule` must re-export `TokenModule` so modules using `@UseGuards(JwtGuard)` can resolve `TokenService`
+- Transaction ownership pattern: whichever service owns the `prisma.$transaction` call passes `tx: Prisma.TransactionClient` down to helpers/other services — used by `AuthService`→`TokenService`/`UserService`, and by `OrderService`'s `orderProduct()` helper
 - bcrypt cost 12 ≈ 300-400ms, libuv thread pool = 4 by default → ~10 signups/sec throughput ceiling on one server
-- Two Redis connections exist: raw ioredis (RedisModule) + cache-manager (CacheModule) — intentional for now
 - Query param DTOs: use `@Query() data: Dto` (no field name), global ValidationPipe handles it
 - `forgotPassword` silently returns success even when email not found — security best practice to not leak user existence
-- `ScheduleModule.forRoot()` registered in AppModule (`@nestjs/schedule`) — enables `@Cron`/`@Interval`/`@Timeout` on any provider app-wide, no per-module import needed
-- `@Interval`/`@Cron` decorator arguments are evaluated at class-definition time (no `this`/DI available) — use `process.env` directly, not `ConfigService`, for these
-- `TOKEN_CLEANUP_CRON_INTERVAL_MS` env var controls `TokenService.cleanTokens` interval (default 600000ms / 10min)
-- Refresh tokens chosen over httpOnly cookies for multi-client support (Android etc.) — rotation + reuse detection is the mitigation for the resulting XSS exposure on web clients (standard OAuth2 public-client pattern)
-- **Google OAuth callback redirect pattern**: the global `ResponseInterceptor` wraps every controller return value in `{ success, data }`, which breaks both raw JSON responses to a browser-redirected request AND Nest's `@Redirect()` decorator (it looks for a top-level `.url`, but the interceptor nests it under `.data`). Solution: `@Res() res: Response` (from `express`) in the callback route — this bypasses the interceptor entirely, call `res.redirect(url)` directly. Service returns the plain URL string; controller performs the redirect.
-- **One-time-code token handoff** (OAuth best practice over putting tokens in query string/fragment): callback generates `randomUUID()`, stores `{ accessToken, refreshToken }` in Redis as `tokens-uid-<uid>` with `EX 60`, redirects browser to `FRONTEND_URL/auth/google/:uid`; frontend calls `GET /auth/tokens/:uid` which does get+del (one-time use) and returns the token pair as JSON
-- **Argon2id over bcrypt**: switched for security (memory-hardness vs GPU cracking), NOT for throughput — Argon2 has the same libuv-threadpool throughput ceiling as bcrypt. `argon2.verify(hash, plain)` — hash argument first (opposite of bcrypt's `compare(plain, hash)`). No migration needed (local/learning DB, no real users to preserve).
-- **`@nestjs/throttler` requires two pieces**: `ThrottlerModule.forRoot(...)` only configures limits — `@Throttle()` decorators are inert metadata unless `ThrottlerGuard` is also registered globally via `{ provide: APP_GUARD, useClass: ThrottlerGuard }` in `AppModule` providers. Default storage is in-memory (fine for single instance; would need Redis-backed storage for multi-instance). Fixed-window algorithm deemed sufficient for auth abuse protection — sliding window would require a custom `ThrottlerStorage` implementation (guard logic stays the same; storage layer owns the algorithm), not a custom guard.
-- **NestJS `CacheInterceptor` (`@nestjs/cache-manager`) is a dumb TTL cache**: default `trackBy()` uses `httpAdapter.getRequestUrl(request)` — the full path + query string — as the cache key, and only for GET requests (`trackBy` returns `undefined` for everything else, so POST/PATCH are never cached). Expiry is the *only* eviction mechanism: no write-driven invalidation, no stampede protection, no SWR, no locks, no retries/backoff. Fine for low-traffic reads where staleness for N seconds is acceptable; not fine once you care about thundering-herd on cache-miss.
-- **Distributed lock fundamentals (for the custom cache interceptor we're about to build)**:
-  - *Acquire* must be one atomic command — `SET key <uuid> NX EX <ttl>`. Two separate "check if locked" + "set lock" calls recreates the same check-then-act race as overselling.
-  - *Release* must be ownership-checked AND atomic — "delete `key` only if its value is still my `<uuid>`" via a Lua script (GET+compare+DEL as one op). A blind `DEL` can delete a *different* process's lock if your TTL expired before you finished and someone else acquired it in the meantime.
-  - *Lock renewal* ("watchdog" pattern, used by Redlock/BullMQ): periodically re-extend the TTL (also ownership-checked, same Lua-script shape) while work is still running. Lets you use a short TTL (fast recovery if the holder crashes) without it expiring mid-work for healthy long-running work. The renewal timer **must** be cleared on every exit path (success and error) — a forgotten `clearInterval` becomes a zombie that either silently no-ops forever (if ownership-checked) or keeps stealing the lock from future legitimate holders (if not).
-  - *Waiters* (lock-not-acquired) need backoff **with jitter** — synchronized retry intervals across many waiters just recreate the stampede at each retry tick.
-  - *Stale fallback* needs a cold-cache branch: if no stale value exists yet (first-ever request), there's nothing to serve — fall through to hitting the DB directly instead of waiting on the lock.
-  - Known theoretical gap (Martin Kleppmann's Redlock critique): if a renewal tick is delayed past the TTL (GC pause, blocked event loop), the lock can be silently lost mid-work. Acceptable as a "know it exists" footnote for a single-Redis-instance learning project — not something we're solving here.
-- **Cache invalidation strategy decided**: "burn the whole shelf" (shared prefix tag + bulk `SCAN` delete) over a reverse-index (per-product → which cache keys reference it). The reverse-index is more precise but needs bookkeeping in both directions — page→products embedded at cache-time is free, but products→pages requires N extra writes per cached page and has no automatic cleanup when a page's TTL expires (stale references pile up forever). The shared-prefix approach over-invalidates (editing one product busts every cached page for that controller) but that's an accepted cost specifically because the stampede-protection lock already makes a burst of post-invalidation misses cheap — not something worth solving precisely for this project.
-- **RxJS Observables are lazy/cold, unlike Promises**: a `Promise`'s executor runs immediately on construction; an `Observable` built via `next.handle().pipe(...)` does nothing at all until something subscribes to it. Returning it from `intercept()` lets Nest subscribe on your behalf; for a background/non-blocking trigger, you must call `.subscribe()` yourself — building the pipeline and never subscribing/returning it is a silent no-op.
-- **`tap()` accepts an object form** — `tap({ next: (v) => {...}, error: (err) => {...} })` — instead of a single function, letting one operator handle both the success and failure paths of the same Observable (needed so `error` can also run cleanup like `clearInterval` + lock release).
-- **RxJS `timeout()` vs a raw `setTimeout`**: `timeout()` is subscribed to the same source doing the work, so it only errors if nothing has emitted by the deadline — if the source finishes first, it does nothing, no manual cancellation needed. A standalone `setTimeout` has no awareness of the work's state and fires unconditionally at its deadline regardless of whether the work already finished; an earlier draft used one to "safety-release" the lock and it directly undermined the watchdog it was paired with (deleting a lock the watchdog was still actively, legitimately renewing). Replaced with `timeout()` piped into the same `next.handle()` call.
-- **ioredis's `.set()` takes positional Redis-command-style args**, not an options object — `redis.set(key, value, 'EX', seconds, 'NX')`, mirroring the raw `SET key value [EX seconds] [NX]` command grammar. An options-object form like `{ EX: seconds }` is node-redis v4's API, not ioredis's, and passing one to ioredis silently does nothing useful.
-- **Redis Lua scripting via `EVAL`**: `KEYS[]` and `ARGV[]` are separated because Redis Cluster needs to know upfront which arguments are key names (for slot/shard routing) versus incidental data — the `numkeys` argument to `EVAL`/`.eval()` declares how many of the following arguments are keys before the rest fall into `ARGV`.
-- **Prisma 7 with `@prisma/adapter-pg` requires `new PrismaClient({ adapter })`** — a bare `new PrismaClient()` throws `PrismaClientInitializationError` now, since the datasource has no `url` in `schema.prisma` and connects via the driver adapter instead.
-- **Load-testing gotchas learned from `scripts/cache-test.js`**:
-  - The global `ThrottlerGuard` (100 req/min, tracked by client IP) applies to `/product/*` too, since `ProductController` has no `@Throttle()` override — any real burst test needs to either account for 429s or temporarily raise the limit (as done this session).
-  - Node's own per-request overhead (event-loop contention parsing/routing many simultaneous connections) is real and shows up even on pure cache-hit paths with zero DB/lock involvement — at 200 concurrent requests, a trivial Redis-only read took 170-300ms versus ~8ms for one sequential request. This inflates the apparent cost of the lock/backoff path too, so raw latency numbers alone don't prove or disprove whether the lock is working — only counting actual DB hits (via query logging) does.
+- `ScheduleModule.forRoot()` registered in AppModule — enables `@Cron`/`@Interval`/`@Timeout` on any provider app-wide, no per-module import needed. `@Interval`/`@Cron` decorator arguments are evaluated at class-definition time (no `this`/DI available) — use `process.env` directly, not `ConfigService`
+- Refresh tokens chosen over httpOnly cookies for multi-client support (Android etc.) — rotation + reuse detection mitigates the resulting XSS exposure (standard OAuth2 public-client pattern)
+- **Google OAuth callback redirect pattern**: global `ResponseInterceptor` wraps every return value in `{ success, data }`, breaking raw redirects — solution is `@Res() res: Response` to bypass the interceptor entirely, service returns a plain URL string, controller calls `res.redirect(url)`
+- **One-time-code token handoff**: callback generates `randomUUID()`, stores tokens in Redis as `tokens-uid-<uid>` (`EX 60`), redirects to `FRONTEND_URL/auth/google/:uid`; frontend calls `GET /auth/tokens/:uid` which does get+del (one-time use)
+- **Argon2id over bcrypt**: for memory-hardness vs GPU cracking, NOT throughput (same libuv-threadpool ceiling). `argon2.verify(hash, plain)` — hash argument first (opposite of bcrypt)
+- **Distributed lock fundamentals** (learned building the cache interceptor, reused for the rate limiter and order idempotency lock):
+  - *Acquire* must be one atomic command — `SET key <val> NX EX <ttl>`. Two separate "check" + "set" calls recreates a check-then-act race.
+  - *Release*, when ownership matters, must be atomic + ownership-checked (Lua GET+compare+DEL) — a blind `DEL` can delete a different process's lock. (The rate limiter and order lock don't need this specifically since they don't have a "release," only expiry + overwrite-with-final-result.)
+  - *Renewal* ("watchdog"): periodic re-extend of a short TTL, must be cleared on **every** exit path via a single `finally` — clearing only in `catch` leaks on success; clearing only inline in each success/error branch is easy to miss a path (both mistakes were made and fixed this session, in the order lock).
+  - *Waiters* need backoff with jitter — synchronized retries recreate the stampede.
+  - Known theoretical gap (Kleppmann's Redlock critique): a renewal tick delayed past the TTL (GC pause, blocked event loop) can silently lose the lock mid-work. A longer TTL + more frequent renewal reduces the odds but doesn't eliminate it — true elimination needs multi-node quorum or fencing tokens. Accepted as a documented, known limitation everywhere it appears in this project (cache lock, rate limiter, order idempotency lock) — not something being solved for a single-Redis-instance learning project.
+- **`@nestjs/throttler` was fully removed and rebuilt from scratch as `RateLimitGuard`** — see the Rate Limiting section for the full build/bug history. Key transferable lesson: **Nest global guards always execute before controller/route-level `@UseGuards`, regardless of registration order elsewhere** — any global guard needing request-scoped context that another guard would normally set up (like `req.user` from `JwtGuard`) must establish that context itself, not depend on ordering.
+- **`SetMetadata` + `Reflector.getAllAndOverride([handler, class])`** is the standard Nest pattern for a per-route-overridable global guard config — `SetMetadata` just tags reflection metadata (must be `return`ed from any wrapper decorator), `getAllAndOverride` checks the handler first then falls back to the class, giving method-level decorators precedence over class-level ones.
+- **`forEach` cannot be awaited, ever, async callback or not** — it always discards whatever the callback returns. This bug was hit twice this session (rate limiter batch work, and again in the reconciliation worker) in slightly different disguises (`forEach` without `return`, then `Promise.all(.map(...))` without `return` inside the mapped callback). The fix is always the same: the mapped/iterated callback must `return` (or itself be `await`ed in a real `for...of` loop) the promise for anything upstream to actually wait on it.
+- **BullMQ repeatable jobs**: `queue.add(name, data, { repeat: { every: ms } })` called once (e.g. in `onModuleInit`) schedules a recurring job — BullMQ de-dupes by config so it's safe to call on every app boot. Registering the queue (`BullModule.registerQueue`) is separate from registering the processor class as a Nest provider — both are required, and forgetting the processor in a module's `providers` array leaves the whole job silently dead (hit and fixed this session).
+- **A mock payment provider that lives inside your own process is not equivalent to a real external payment gateway for recovery purposes** — a real gateway remembers a charge's outcome independently of your server's lifetime and can be queried later by idempotency key; an in-process `setTimeout`-based mock has no memory beyond the process that's running it. A crash before it resolves means the "true" outcome is unrecoverable, not just temporarily unknown — reconciliation logic against such a mock can only apply a policy (e.g. "assume failed"), not recover truth.
+- **Module wiring mistake (module in `providers` instead of `imports`, or a provider never added to `providers` at all) recurred multiple times this session** across different features (`OrderModule`↔`PaymentModule` early on, `rateLimitGuard` casing typo in `GuardModule`'s `providers`/`exports`, `cleanupWorker` initially missing from `OrderModule.providers` entirely) — worth deliberately double-checking this specific thing (is the class actually in a `providers` array somewhere it can be constructed, and are its own dependencies resolvable from that module's `imports`) any time a new guard/worker/service is wired up.
+- **NestJS `CacheInterceptor` (`@nestjs/cache-manager`)'s default `trackBy()`** uses the full path+query string as the cache key, GET-only, expiry-only eviction — no stampede protection, no invalidation. This was the motivation for building the custom `CacheInterceptor`.
+- **ioredis's `.set()` takes positional Redis-command-style args**, not an options object — `redis.set(key, value, 'EX', seconds, 'NX')`.
+- **Redis Lua scripting via `EVAL`**: `KEYS[]`/`ARGV[]` split lets Redis Cluster route by key upfront; `numkeys` tells `EVAL` how many following args are keys before the rest fall into `ARGV`.
+- **Prisma 7 with `@prisma/adapter-pg` requires `new PrismaClient({ adapter })`** — no `url` in `schema.prisma`, connects via driver adapter instead.

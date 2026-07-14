@@ -17,12 +17,12 @@ import { ForgotPasswordDto } from './dto/forgotPassword.dto';
 import { ResetPasswordDto } from './dto/resetPassword.dto';
 import { ResetPasswordQueryDto } from './dto/resetPasswordQuery.dto';
 import { RefreshDto } from './dto/refresh.dto';
-import { Throttle } from '@nestjs/throttler';
-import { GoogleAuthGuard } from '../guards/google.guard';
+import { GoogleAuthGuard } from '../common/guards/google.guard';
 import { getTokensDto } from './dto/getTokens.dto';
 import type { Response } from 'express';
+import { RateLimit } from '../common/decorators/rate-limit.decorator';
 
-@Throttle({ default: { limit: 5, ttl: 60_000 } })
+@RateLimit(10, 1000 * 60 * 10)
 @Controller('auth')
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
@@ -37,11 +37,12 @@ export class AuthController {
     return this.authService.localSignup(data.name, data.email, data.password);
   }
 
-  @Throttle({ default: { limit: 1, ttl: 60_000 } })
   @Get('/verifyEmail')
   verifyEmail(@Query() data: VerifyEmailDto) {
     return this.authService.verifyEmail(data.token);
   }
+
+  @RateLimit(1, 1000 * 60 * 5) // 1 per 5 minutes
   @Post('/forgot-password')
   forgotPassword(@Query() data: ForgotPasswordDto) {
     return this.authService.forgotPassword(data.email);
