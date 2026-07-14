@@ -17,6 +17,9 @@ export class EmailProcessor extends WorkerHost {
       case 'send-reset':
         await this.handleResetEmail(job.data);
         break;
+      case 'notify-email':
+        await this.sendNotificationEmail(job.data);
+        break;
     }
   }
 
@@ -40,6 +43,21 @@ export class EmailProcessor extends WorkerHost {
   }) {
     // await this.emailService.sendResetEmail(data.name, data.email, data.token);
     console.log('Sending Email.');
+  }
+
+  private async sendNotificationEmail(data: {
+    quantity: number;
+    user: { name: string; email: string };
+    product: { name: string };
+    productId: string;
+  }) {
+    // await this.emailService.sendRestockNotificationEmail(
+    //   data.user.name,
+    //   data.user.email,
+    //   data.product.name,
+    //   data.quantity,
+    //   data.productId,
+    // );
   }
 
   @OnWorkerEvent('completed')

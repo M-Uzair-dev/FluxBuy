@@ -13,6 +13,7 @@ import { cleanupWorker } from './cleanupWorker';
     BullModule.registerQueue({
       name: 'order-cleanup',
     }),
+    BullModule.registerQueue({ name: 'email' }),
   ],
   controllers: [OrderController],
   providers: [OrderService, cleanupWorker],

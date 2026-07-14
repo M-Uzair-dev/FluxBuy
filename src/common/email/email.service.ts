@@ -50,4 +50,24 @@ export class EmailService {
 
     await this.sendEmail(email, 'Reset your password', html);
   }
+
+  async sendRestockNotificationEmail(
+    name: string,
+    email: string,
+    productName: string,
+    quantity: number,
+    productId: string,
+  ) {
+    const url = `${this.config.getOrThrow('FRONTEND_URL')}/product/${productId}`;
+    const html = readFileSync(
+      join(__dirname, 'templates/notify-restock.html'),
+      'utf-8',
+    )
+      .replace(/{{productUrl}}/g, url)
+      .replace(/{{productName}}/g, productName)
+      .replace(/{{quantity}}/g, String(quantity))
+      .replace(/{{name}}/g, name);
+
+    await this.sendEmail(email, `${productName} is back in stock`, html);
+  }
 }

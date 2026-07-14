@@ -11,15 +11,27 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const status =
       exception instanceof HttpException ? exception.getStatus() : 500;
     const response = host.switchToHttp().getResponse();
-    const data =
+    let data: any =
       exception instanceof HttpException
-        ? (exception.getResponse() as {
-            message: string;
-          })
+        ? exception.getResponse()
         : { message: 'Something went Wrong!' };
+    if (typeof data == 'string') {
+      data = {
+        message: data,
+      };
+    }
+
+    let values: any = Object.values(data.errors || {});
+    if (values.length > 0) {
+      values = values[0][0];
+    } else {
+      values = undefined;
+    }
+
     return response.status(status).json({
       success: false,
-      error: data.message,
+      message: data.message || values || 'Something went wrong!',
+      errors: data.errors,
     });
   }
 }

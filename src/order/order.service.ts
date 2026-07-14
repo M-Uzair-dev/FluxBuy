@@ -10,12 +10,16 @@ import { PrismaService } from '../common/prisma/prisma.service';
 import { PaymentService } from '../payment/payment.service';
 import Redis from 'ioredis';
 import { Prisma } from '@prisma/client';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import { PrismaClient } from '@prisma/client/extension';
 
 async function orderProduct(
   productId: string,
   quantity: number,
   userId: string,
   tx: Prisma.TransactionClient,
+  prisma: PrismaClient,
 ) {
   let product;
   try {
@@ -45,6 +49,24 @@ async function orderProduct(
       if (!existing) throw new NotFoundException('Product has been deleted.');
       if (existing.dropTime > new Date())
         throw new BadRequestException('The product has not dropped yet.');
+
+      await prisma.notifyRequest.upsert({
+        where: {
+          userId_productId: {
+            userId,
+            productId,
+          },
+        },
+        update: {
+          quantity,
+        },
+        create: {
+          userId,
+          productId,
+          quantity,
+        },
+      });
+
       throw new BadRequestException(
         'Product does not have sufficient quantity.',
       );
@@ -66,6 +88,7 @@ export class OrderService {
     private readonly prisma: PrismaService,
     private readonly paymentService: PaymentService,
     @Inject('REDIS_CLIENT') private readonly redis: Redis,
+    @InjectQueue('email') private readonly emailQueue: Queue,
   ) {}
 
   async placeOrder(
@@ -113,7 +136,7 @@ export class OrderService {
 
       // reserver the product stock, and create the order record
       const order = await this.prisma.$transaction(async (tx) => {
-        return orderProduct(productId, quantity, userId, tx);
+        return orderProduct(productId, quantity, userId, tx, this.prisma);
       });
 
       // call the payment provider with card details
@@ -138,6 +161,7 @@ export class OrderService {
               },
             },
           });
+          await this.notifyWaiters(productId, tx);
         }
         return await tx.order.update({
           where: {
@@ -174,5 +198,55 @@ export class OrderService {
       maxRetries--;
     }
     throw new BadRequestException('An order is already in process.');
+  }
+
+  async notifyWaiters(productId: string, tx: Prisma.TransactionClient) {
+    const product = await tx.product.findUnique({
+      where: {
+        id: productId,
+      },
+      select: {
+        quantity: true,
+      },
+    });
+    if (!product) return;
+
+    let waitingUsers = (
+      await tx.notifyRequest.findMany({
+        where: {
+          productId,
+          quantity: {
+            lte: product.quantity,
+          },
+        },
+        include: {
+          user: {
+            select: {
+              name: true,
+              email: true,
+            },
+          },
+          product: {
+            select: {
+              name: true,
+            },
+          },
+        },
+      })
+    ).map((notification) => {
+      return {
+        name: 'notify-email',
+        data: notification,
+      };
+    });
+    await this.emailQueue.addBulk(waitingUsers);
+    await tx.notifyRequest.deleteMany({
+      where: {
+        productId,
+        quantity: {
+          lte: product.quantity,
+        },
+      },
+    });
   }
 }
