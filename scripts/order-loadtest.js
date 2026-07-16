@@ -41,6 +41,7 @@ const prisma = new PrismaClient({ adapter });
 async function clearDb() {
   console.log('Clearing DB...');
   await prisma.payment.deleteMany();
+  await prisma.notifyRequest.deleteMany();
   await prisma.order.deleteMany();
   await prisma.token.deleteMany();
   await prisma.product.deleteMany();

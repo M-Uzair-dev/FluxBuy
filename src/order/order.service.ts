@@ -1,7 +1,5 @@
 import {
   BadRequestException,
-  ForbiddenException,
-  HttpException,
   Inject,
   Injectable,
   NotFoundException,
@@ -12,7 +10,6 @@ import Redis from 'ioredis';
 import { Prisma } from '@prisma/client';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
-import { PrismaClient } from '@prisma/client/extension';
 
 const REDIS_STOCK_RESERVE_LUA = `
     local current_stock = tonumber(redis.call("get", KEYS[1]) or 0)
@@ -72,6 +69,7 @@ export class OrderService {
     private readonly paymentService: PaymentService,
     @Inject('REDIS_CLIENT') private readonly redis: Redis,
     @InjectQueue('email') private readonly emailQueue: Queue,
+    @InjectQueue('payment') private readonly paymentQueue: Queue,
   ) {}
 
   async placeOrder(
@@ -113,7 +111,6 @@ export class OrderService {
       });
 
       if (existingOrder) {
-        await this.redis.set(key, JSON.stringify(existingOrder), 'EX', 10);
         return existingOrder;
       }
 
@@ -181,7 +178,7 @@ export class OrderService {
         );
       }
 
-      // reserver the product stock, and create the order record
+      // reserve the product stock, and create the order record
       const order = await this.prisma.$transaction(
         async (tx) => {
           return orderProduct(productId, quantity, userId, tx, this.redis);
@@ -190,46 +187,15 @@ export class OrderService {
       );
 
       // call the payment provider with card details
-      const status = await this.paymentService.chargeCard(
-        cardDetails.cardNumber,
-        cardDetails.cvc,
-        cardDetails.expireDate,
-        order.totalAmount,
-        order.id,
-      );
-
-      // status can be 'PENDING', 'FAILED' or 'PAID' we return the stock if 'FAILED' and then set the status of order accordingly.
-      const updatedOrder = await this.prisma.$transaction(
-        async (tx) => {
-          if (status == 'FAILED') {
-            await tx.product.update({
-              where: {
-                id: productId,
-              },
-              data: {
-                quantity: {
-                  increment: quantity,
-                },
-              },
-            });
-            await this.redis.incrby(stockKey, quantity);
-            await this.notifyWaiters(productId, tx);
-          }
-          return await tx.order.update({
-            where: {
-              id: order.id,
-            },
-            data: {
-              status: status,
-            },
-          });
-        },
-        { timeout: 15000 },
-      );
-
-      // now we finally set the final value in the key for other polling requests.
-      await this.redis.set(key, JSON.stringify(updatedOrder), 'EX', 10);
-      return updatedOrder;
+      const paymentData = {
+        cardDetails,
+        order,
+        stockKey,
+        key,
+      };
+      await this.redis.set(key, JSON.stringify(order), 'EX', 10);
+      await this.paymentQueue.add('charge-card', paymentData);
+      return order;
     } catch (e) {
       throw e;
     } finally {
@@ -266,55 +232,5 @@ export class OrderService {
     throw new BadRequestException(
       'Unable to fetch quantity, please try again.',
     );
-  }
-
-  async notifyWaiters(productId: string, tx: Prisma.TransactionClient) {
-    const product = await tx.product.findUnique({
-      where: {
-        id: productId,
-      },
-      select: {
-        quantity: true,
-      },
-    });
-    if (!product) return;
-
-    let waitingUsers = (
-      await tx.notifyRequest.findMany({
-        where: {
-          productId,
-          quantity: {
-            lte: product.quantity,
-          },
-        },
-        include: {
-          user: {
-            select: {
-              name: true,
-              email: true,
-            },
-          },
-          product: {
-            select: {
-              name: true,
-            },
-          },
-        },
-      })
-    ).map((notification) => {
-      return {
-        name: 'notify-email',
-        data: notification,
-      };
-    });
-    await this.emailQueue.addBulk(waitingUsers);
-    await tx.notifyRequest.deleteMany({
-      where: {
-        productId,
-        quantity: {
-          lte: product.quantity,
-        },
-      },
-    });
   }
 }

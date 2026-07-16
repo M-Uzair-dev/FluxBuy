@@ -12,7 +12,10 @@ export class PaymentService {
     return new Promise((resolve) => {
       setTimeout(
         async () => {
-          if (Math.random() < this.failureRate || expireDate < new Date()) {
+          if (
+            Math.random() < this.failureRate ||
+            new Date(expireDate) < new Date()
+          ) {
             resolve(false);
           } else resolve(true);
         },
