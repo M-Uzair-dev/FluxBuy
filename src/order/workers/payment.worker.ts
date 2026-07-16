@@ -49,16 +49,6 @@ export class PaymentWorker extends WorkerHost {
     const updatedOrder = await this.prisma.$transaction(
       async (tx) => {
         if (status == 'FAILED') {
-          await tx.product.update({
-            where: {
-              id: data.order.productId,
-            },
-            data: {
-              quantity: {
-                increment: data.order.quantity,
-              },
-            },
-          });
           await this.redis.incrby(data.stockKey, data.order.quantity);
           await this.notifyWaiters(data.order.productId, tx);
         }

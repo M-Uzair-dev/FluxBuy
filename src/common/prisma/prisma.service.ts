@@ -12,7 +12,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
       user: configService.get('PG_USER') || 'postgres',
       password: configService.get('PG_PASSWORD') || 'admin',
       database: configService.get('PG_DATABASE') || 'fluxbuy',
-      max: 30,
+      max: 10,
     });
     super({ adapter });
   }

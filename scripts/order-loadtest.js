@@ -17,6 +17,7 @@
 const autocannon = require('autocannon');
 const { PrismaClient } = require('@prisma/client');
 const { PrismaPg } = require('@prisma/adapter-pg');
+const Redis = require('ioredis');
 
 const BASE_URL = 'http://localhost:5000';
 const DROP_DELAY_MS = 3000; // product drops 3s after creation, same as order-test.js
@@ -37,6 +38,14 @@ const pgUrl =
 
 const adapter = new PrismaPg({ connectionString: pgUrl });
 const prisma = new PrismaClient({ adapter });
+
+// Stock's live source of truth is now Redis (Postgres's Product.quantity is just an
+// eventually-consistent projection SyncWorker writes back every 60s) — verify() needs
+// its own client to check the number that's actually authoritative right after a run.
+const redis = new Redis({
+  port: Number(process.env.REDIS_PORT) || 6379,
+  host: process.env.REDIS_HOST || '127.0.0.1',
+});
 
 async function clearDb() {
   console.log('Clearing DB...');
@@ -104,12 +113,19 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Same accounting check as order-test.js: does final Postgres stock equal
-// initial stock minus everything actually paid/still-pending? If not, something
-// oversold or a restore path silently failed to run.
+// Accounting check: does the live Redis stock counter equal initial stock minus
+// everything actually paid/still-pending? If not, something oversold or a restore
+// path silently failed to run.
+//
+// Checks Redis (stock:<productId>), not Postgres's Product.quantity — Postgres is now
+// just an eventually-consistent projection SyncWorker writes back every ~60s, so reading
+// it right after a burst either shows a stale (usually pre-run) value, or a partially-
+// synced one, neither of which reflects reality yet. Redis is updated synchronously by
+// every reservation/restore, so it's the only number worth asserting against here.
 async function verify(productId, initialQuantity) {
-  console.log('\n--- verifying final DB state ---');
-  const product = await prisma.product.findUnique({ where: { id: productId } });
+  console.log('\n--- verifying final state ---');
+  const redisStock = Number(await redis.get('stock:' + productId));
+  const pgProduct = await prisma.product.findUnique({ where: { id: productId } });
   const orders = await prisma.order.findMany({ where: { productId } });
 
   const byStatus = orders.reduce((acc, o) => {
@@ -125,19 +141,22 @@ async function verify(productId, initialQuantity) {
     .filter((o) => o.status === 'PENDING')
     .reduce((sum, o) => sum + o.quantity, 0);
 
-  console.log(`initial stock: ${initialQuantity}, final stock: ${product.quantity}`);
+  console.log(`initial stock: ${initialQuantity}, redis stock: ${redisStock}`);
+  console.log(
+    `postgres stock (informational only, lags until SyncWorker runs): ${pgProduct.quantity}`,
+  );
   console.log(`PAID quantity: ${paidQuantity}, PENDING quantity: ${pendingQuantity}`);
 
-  if (product.quantity < 0) {
-    console.error('FAIL: product quantity went negative — overselling occurred.');
+  if (redisStock < 0) {
+    console.error('FAIL: redis stock went negative — overselling occurred.');
     return false;
   }
 
   const expectedFinalQuantity = initialQuantity - paidQuantity - pendingQuantity;
-  if (product.quantity !== expectedFinalQuantity) {
+  if (redisStock !== expectedFinalQuantity) {
     console.error(
-      `FAIL: stock mismatch. expected ${expectedFinalQuantity}, got ${product.quantity} ` +
-        '(a restore path may not be mirroring Redis/Postgres correctly).',
+      `FAIL: stock mismatch. expected ${expectedFinalQuantity}, got ${redisStock} ` +
+        '(a restore path may not be decrementing/incrementing Redis correctly).',
     );
     return false;
   }
@@ -253,6 +272,7 @@ async function main() {
 
   await verify(productId, PRODUCT_QUANTITY);
   await prisma.$disconnect();
+  redis.disconnect();
 }
 
 main().catch((err) => {

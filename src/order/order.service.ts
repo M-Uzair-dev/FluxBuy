@@ -5,9 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { PaymentService } from '../payment/payment.service';
 import Redis from 'ioredis';
-import { Prisma } from '@prisma/client';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 
@@ -16,59 +14,18 @@ const REDIS_STOCK_RESERVE_LUA = `
     local reserve_amount = tonumber(ARGV[1])
 
     if current_stock >= reserve_amount then
+      redis.call("expire", KEYS[1], 120)
       return redis.call("decrby", KEYS[1], reserve_amount)
     else
       return -1
     end
 `;
 
-async function orderProduct(
-  productId: string,
-  quantity: number,
-  userId: string,
-  tx: Prisma.TransactionClient,
-  redis: Redis,
-) {
-  let product;
-  try {
-    product = await tx.product.update({
-      where: {
-        id: productId,
-        dropTime: {
-          lt: new Date(),
-        },
-      },
-      data: {
-        quantity: {
-          decrement: quantity,
-        },
-      },
-    });
-  } catch (e: any) {
-    redis.incrby('stock:' + productId, quantity);
-    if (e.code === 'P2025') {
-      throw new BadRequestException(
-        "Wither the product doesnt exist, or it hasn't dropped yet. Please check again.",
-      );
-    } else throw e;
-  }
-  return await tx.order.create({
-    data: {
-      productId,
-      quantity,
-      totalAmount: product.price * quantity,
-      userId: userId,
-    },
-  });
-}
-
 @Injectable()
 export class OrderService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly paymentService: PaymentService,
     @Inject('REDIS_CLIENT') private readonly redis: Redis,
-    @InjectQueue('email') private readonly emailQueue: Queue,
     @InjectQueue('payment') private readonly paymentQueue: Queue,
   ) {}
 
@@ -102,56 +59,37 @@ export class OrderService {
 
       // make sure this user doesnt already has a pending order in progress.
 
-      const existingOrder = await this.prisma.order.findFirst({
-        where: {
-          userId,
-          productId,
-          status: 'PENDING',
+      const product = await this.prisma.product.findUnique({
+        where: { id: productId },
+        select: {
+          price: true,
+          dropTime: true,
+          quantity: true,
+          orders: {
+            where: { userId, status: 'PENDING' },
+            take: 1,
+          },
         },
       });
 
-      if (existingOrder) {
-        return existingOrder;
+      if (!product || product.dropTime > new Date())
+        throw new BadRequestException(
+          "Either the product was deleted, or hasn't dropped yet.",
+        );
+
+      if (product.orders[0]) {
+        return product.orders[0];
       }
 
       const stockKey = 'stock:' + productId;
 
-      const setInitialQuantity = await this.redis.set(
+      await this.redis.set(
         stockKey,
-        -1,
+        JSON.stringify(product.quantity),
         'EX',
-        2,
+        120,
         'NX',
       );
-
-      if (setInitialQuantity) {
-        let StockIntervalId = setInterval(() => {
-          this.redis.expire(stockKey, 2);
-        }, 1000);
-
-        let product = await this.prisma.product.findUnique({
-          where: {
-            id: productId,
-          },
-          select: {
-            quantity: true,
-          },
-        });
-        if (!product) {
-          clearInterval(StockIntervalId);
-          await this.redis.del(stockKey);
-          throw new NotFoundException('Product Not Found!');
-        }
-        clearInterval(StockIntervalId);
-        await this.redis.set(
-          stockKey,
-          JSON.stringify(product.quantity),
-          'EX',
-          60,
-        );
-      } else {
-        await this.pollForQuantity(stockKey);
-      }
 
       const RemainingStock = Number(
         await this.redis.eval(REDIS_STOCK_RESERVE_LUA, 1, stockKey, quantity),
@@ -179,12 +117,23 @@ export class OrderService {
       }
 
       // reserve the product stock, and create the order record
-      const order = await this.prisma.$transaction(
-        async (tx) => {
-          return orderProduct(productId, quantity, userId, tx, this.redis);
-        },
-        { timeout: 15000 },
-      );
+
+      let order;
+      try {
+        await this.redis.sadd('sync:products:stock', productId);
+        order = await this.prisma.order.create({
+          data: {
+            quantity,
+            productId,
+            userId,
+            totalAmount: product.price * quantity,
+          },
+        });
+      } catch (e) {
+        await this.redis.incrby(stockKey, quantity);
+        console.log('Order creatin failed: ', e);
+        throw e;
+      }
 
       // call the payment provider with card details
       const paymentData = {
@@ -218,19 +167,5 @@ export class OrderService {
       maxRetries--;
     }
     throw new BadRequestException('An order is already in process.');
-  }
-  async pollForQuantity(key: string) {
-    const waitMS = 500; // poll every 500ms
-    let maxRetries = 10; // poll for a max of 10 retries, which means for 5 seconds.
-
-    while (maxRetries > 0) {
-      const data = await this.redis.get(key);
-      if (data && data !== '-1') return JSON.parse(data);
-      await this.sleep(waitMS);
-      maxRetries--;
-    }
-    throw new BadRequestException(
-      'Unable to fetch quantity, please try again.',
-    );
   }
 }

@@ -1,6 +1,6 @@
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Job, Queue } from 'bullmq';
-import { PrismaService } from '../common/prisma/prisma.service';
+import { PrismaService } from '../../common/prisma/prisma.service';
 import { Inject } from '@nestjs/common';
 import Redis from 'ioredis';
 
@@ -23,15 +23,15 @@ export class cleanupWorker extends WorkerHost {
   }
 
   onModuleInit() {
-    this.cleanupQueue.add(
-      'cleanup-job',
-      {},
-      {
-        repeat: {
-          every: 1000 * 10, // run the worker every 10 seconds
-        },
-      },
-    );
+    // this.cleanupQueue.add(
+    //   'cleanup-job',
+    //   {},
+    //   {
+    //     repeat: {
+    //       every: 1000 * 10, // run the worker every 10 seconds
+    //     },
+    //   },
+    // );
   }
   async process(job: Job, token?: string): Promise<any> {
     const orders = await this.prisma.order.findMany({
@@ -85,16 +85,16 @@ export class cleanupWorker extends WorkerHost {
                   status: 'FAILED',
                 },
               });
-              await tx.product.update({
-                where: {
-                  id: order.productId,
-                },
-                data: {
-                  quantity: {
-                    increment: order.quantity,
-                  },
-                },
-              });
+              // await tx.product.update({
+              //   where: {
+              //     id: order.productId,
+              //   },
+              //   data: {
+              //     quantity: {
+              //       increment: order.quantity,
+              //     },
+              //   },
+              // });
               await tx.payment.updateMany({
                 where: {
                   orderId: order.id,
