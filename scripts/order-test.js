@@ -6,7 +6,19 @@ const BASE_URL = 'http://localhost:5000';
 const PRODUCT_QUANTITY = 20;
 const DROP_DELAY_MS = 3000; // product drops 3s after creation
 
-const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
+const pgUrl =
+  'postgres://' +
+  (process.env.PG_USER || 'postgres') +
+  ':' +
+  (process.env.PG_PASSWORD || 'admin') +
+  '@' +
+  (process.env.PG_HOST || 'localhost') +
+  ':' +
+  (process.env.PG_PORT || 5433) +
+  '/' +
+  (process.env.PG_DATABASE || 'fluxbuy');
+
+const adapter = new PrismaPg({ connectionString: pgUrl });
 const prisma = new PrismaClient({ adapter });
 
 async function clearDb() {
@@ -75,6 +87,7 @@ async function buy(token, productId, quantity) {
   const body = {
     productId,
     quantity,
+    idempotencyKey: `${token}-${productId}-${Date.now()}-${Math.random()}`,
     cardDetails: {
       cardNumber: '4242424242424242',
       cvc: 123,
@@ -93,10 +106,14 @@ async function buy(token, productId, quantity) {
   return { status: res.status, json };
 }
 
-async function runBurst(tokens, productId) {
-  console.log(`\n--- firing ${tokens.length} concurrent buy(1) requests ---`);
+async function runBurst(tokens, productId, maxQtyPerBuyer) {
+  console.log(
+    `\n--- firing ${tokens.length} concurrent buy(1-${maxQtyPerBuyer}) requests ---`,
+  );
   const results = await Promise.all(
-    tokens.map((token) => buy(token, productId, 1)),
+    tokens.map((token) =>
+      buy(token, productId, 1 + Math.floor(Math.random() * maxQtyPerBuyer)),
+    ),
   );
 
   const succeeded = results.filter((r) => r.status === 201 || r.status === 200);
@@ -105,7 +122,7 @@ async function runBurst(tokens, productId) {
   console.log(`responded 2xx: ${succeeded.length}, rejected: ${rejected.length}`);
   const rejectReasons = {};
   for (const r of rejected) {
-    const msg = r.json?.error || `HTTP ${r.status}`;
+    const msg = r.json?.message || `HTTP ${r.status}`;
     rejectReasons[msg] = (rejectReasons[msg] || 0) + 1;
   }
   if (Object.keys(rejectReasons).length > 0) {
@@ -155,22 +172,24 @@ async function verify(productId, initialQuantity) {
 }
 
 const CONCURRENCY = Number(process.argv[2]) || 50;
+const QUANTITY = Number(process.argv[3]) || PRODUCT_QUANTITY;
+const MAX_QTY_PER_BUYER = Number(process.argv[4]) || 1;
 
 async function main() {
   await clearDb();
 
   const tokens = await signupUsers(CONCURRENCY);
   const sellerToken = tokens[0];
-  const productId = await addProduct(sellerToken, PRODUCT_QUANTITY, DROP_DELAY_MS);
+  const productId = await addProduct(sellerToken, QUANTITY, DROP_DELAY_MS);
   console.log(
-    `Created product ${productId} with ${PRODUCT_QUANTITY} units, dropping in ${DROP_DELAY_MS}ms.`,
+    `Created product ${productId} with ${QUANTITY} units, dropping in ${DROP_DELAY_MS}ms.`,
   );
 
   console.log(`Waiting for drop time to pass...`);
   await sleep(DROP_DELAY_MS + 500);
 
-  await runBurst(tokens, productId);
-  await verify(productId, PRODUCT_QUANTITY);
+  await runBurst(tokens, productId, MAX_QTY_PER_BUYER);
+  await verify(productId, QUANTITY);
 
   await prisma.$disconnect();
 }

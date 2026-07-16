@@ -1,12 +1,23 @@
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Job, Queue } from 'bullmq';
 import { PrismaService } from '../common/prisma/prisma.service';
+import { Inject } from '@nestjs/common';
+import Redis from 'ioredis';
+
+const REDIS_INCREMENT_LUA = `
+  if redis.call("EXISTS", KEYS[1]) == 1 then
+    return redis.call("INCRBY", KEYS[1], ARGV[1])
+  else
+    return nil
+  end
+`;
 
 @Processor('order-cleanup')
 export class cleanupWorker extends WorkerHost {
   constructor(
     @InjectQueue('order-cleanup') private readonly cleanupQueue: Queue,
     private readonly prisma: PrismaService,
+    @Inject('REDIS_CLIENT') private readonly redis: Redis,
   ) {
     super();
   }
@@ -28,6 +39,13 @@ export class cleanupWorker extends WorkerHost {
         status: 'PENDING',
         createdAt: {
           lt: new Date(Date.now() - 60000),
+        },
+      },
+      include: {
+        product: {
+          select: {
+            id: true,
+          },
         },
       },
     });
@@ -53,6 +71,12 @@ export class cleanupWorker extends WorkerHost {
                 },
               });
             } else {
+              await this.redis.eval(
+                REDIS_INCREMENT_LUA,
+                1,
+                'stock:' + order.product.id,
+                order.quantity,
+              );
               await tx.order.update({
                 where: {
                   id: order.id,

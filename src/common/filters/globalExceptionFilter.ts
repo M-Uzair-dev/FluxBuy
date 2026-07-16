@@ -8,6 +8,7 @@ import {
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
   catch(exception: any, host: ArgumentsHost) {
+    console.error(exception);
     const status =
       exception instanceof HttpException ? exception.getStatus() : 500;
     const response = host.switchToHttp().getResponse();

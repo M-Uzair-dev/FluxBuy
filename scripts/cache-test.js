@@ -6,11 +6,24 @@ const BASE_URL = 'http://localhost:5000';
 const PRODUCT_COUNT = 5;
 const BURST_COUNT = 20;
 
-const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
+const pgUrl =
+  'postgres://' +
+  (process.env.PG_USER || 'postgres') +
+  ':' +
+  (process.env.PG_PASSWORD || 'admin') +
+  '@' +
+  (process.env.PG_HOST || 'localhost') +
+  ':' +
+  (process.env.PG_PORT || 5433) +
+  '/' +
+  (process.env.PG_DATABASE || 'fluxbuy');
+
+const adapter = new PrismaPg({ connectionString: pgUrl });
 const prisma = new PrismaClient({ adapter });
 
 async function clearDb() {
   console.log('Clearing DB...');
+  await prisma.payment.deleteMany();
   await prisma.order.deleteMany();
   await prisma.token.deleteMany();
   await prisma.product.deleteMany();

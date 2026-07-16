@@ -27,6 +27,10 @@ export class PrismaExceptionFilter implements ExceptionFilter {
         status: HttpStatus.BAD_REQUEST,
         message: 'Value too long for field',
       },
+      P2034: {
+        status: HttpStatus.BAD_REQUEST,
+        message: 'Transaction failed due to a write conflict or a deadlock',
+      },
     };
 
     const mapped = errorMap[exception.code] ?? {

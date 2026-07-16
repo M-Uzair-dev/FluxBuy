@@ -24,7 +24,10 @@ import { RateLimitGuard } from './common/guards/rateLimit.guard';
     }),
     RedisModule,
     BullModule.forRoot({
-      connection: { host: 'localhost', port: 6379 },
+      connection: {
+        host: process.env.REDIS_HOST || 'localhost',
+        port: Number(process.env.REDIS_PORT) || 6379,
+      },
     }),
 
     EmailWorkerModule,
@@ -43,10 +46,12 @@ import { RateLimitGuard } from './common/guards/rateLimit.guard';
   controllers: [AppController],
   providers: [
     AppService,
-    {
-      provide: APP_GUARD,
-      useClass: RateLimitGuard,
-    },
+    // Rate limiter temporarily disabled for load testing (single-IP test traffic
+    // can't simulate distinct clients). Re-enable before merging/deploying.
+    // {
+    //   provide: APP_GUARD,
+    //   useClass: RateLimitGuard,
+    // },
   ],
 })
 export class AppModule {}

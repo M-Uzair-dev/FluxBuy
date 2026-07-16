@@ -106,7 +106,7 @@ model Payment {
   status paymentStatus @default(PENDING) 
   amount          Decimal
   orderId String @unique
-  Order Order @relation(references: [id], fields: [orderId])
+  order Order @relation(references: [id], fields: [orderId])
   createdAt       DateTime @default(now())
 }
 
