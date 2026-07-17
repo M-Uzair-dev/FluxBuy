@@ -23,15 +23,15 @@ export class cleanupWorker extends WorkerHost {
   }
 
   onModuleInit() {
-    // this.cleanupQueue.add(
-    //   'cleanup-job',
-    //   {},
-    //   {
-    //     repeat: {
-    //       every: 1000 * 10, // run the worker every 10 seconds
-    //     },
-    //   },
-    // );
+    this.cleanupQueue.add(
+      'cleanup-job',
+      {},
+      {
+        repeat: {
+          every: 1000 * 10, // run the worker every 10 seconds
+        },
+      },
+    );
   }
   async process(job: Job, token?: string): Promise<any> {
     const orders = await this.prisma.order.findMany({
@@ -47,68 +47,73 @@ export class cleanupWorker extends WorkerHost {
             id: true,
           },
         },
+        payment: {
+          select: { status: true, id: true },
+        },
       },
     });
 
     console.log('Cleaning up ', orders.length, ' orders.');
 
+    let failedOrders: string[] = [];
+    let paidOrders: string[] = [];
+    let failedPayments: any[] = [];
+    let quantities = {};
+
     await Promise.all(
       orders.map(async (order) => {
-        try {
-          return await this.prisma.$transaction(async (tx) => {
-            const payment = await tx.payment.findUnique({
-              where: {
-                orderId: order.id,
-              },
-            });
-            if (payment?.status == 'PAID') {
-              await tx.order.update({
-                where: {
-                  id: order.id,
-                },
-                data: {
-                  status: 'PAID',
-                },
-              });
-            } else {
-              await this.redis.eval(
-                REDIS_INCREMENT_LUA,
-                1,
-                'stock:' + order.product.id,
-                order.quantity,
-              );
-              await tx.order.update({
-                where: {
-                  id: order.id,
-                },
-                data: {
-                  status: 'FAILED',
-                },
-              });
-              // await tx.product.update({
-              //   where: {
-              //     id: order.productId,
-              //   },
-              //   data: {
-              //     quantity: {
-              //       increment: order.quantity,
-              //     },
-              //   },
-              // });
-              await tx.payment.updateMany({
-                where: {
-                  orderId: order.id,
-                },
-                data: {
-                  status: 'FAILED',
-                },
-              });
-            }
-          });
-        } catch (e) {
-          console.error(e);
+        if (order.payment?.status == 'PAID') {
+          paidOrders.push(order.id);
+        } else {
+          failedOrders.push(order.id);
+          if (order.payment) {
+            failedPayments.push(order.payment.id);
+          }
+          const redisKey = 'stock:' + order.product.id;
+          quantities[redisKey] = (quantities[redisKey] ?? 0) + order.quantity;
         }
       }),
     );
+    await this.prisma.$transaction(async (tx) => {
+      await tx.order.updateMany({
+        where: {
+          id: {
+            in: failedOrders,
+          },
+        },
+        data: {
+          status: 'FAILED',
+        },
+      });
+      await tx.order.updateMany({
+        where: {
+          id: {
+            in: paidOrders,
+          },
+        },
+        data: {
+          status: 'PAID',
+        },
+      });
+      await tx.payment.updateMany({
+        where: {
+          id: {
+            in: failedPayments,
+          },
+        },
+        data: {
+          status: 'FAILED',
+        },
+      });
+    });
+    let keys = Object.keys(quantities);
+
+    if (keys.length > 0) {
+      const pipeline = this.redis.pipeline();
+      keys.map(async (key) => {
+        pipeline.eval(REDIS_INCREMENT_LUA, 1, key, quantities[key]);
+      });
+      await pipeline.exec();
+    }
   }
 }
