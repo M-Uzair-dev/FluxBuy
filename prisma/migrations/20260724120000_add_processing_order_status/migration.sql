@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "orderStatus" ADD VALUE 'PROCESSING' BEFORE 'PAID';

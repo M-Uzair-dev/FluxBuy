@@ -21,6 +21,7 @@ enum tokenType {
 
 enum orderStatus {
   PENDING
+  PROCESSING
   PAID
   FAILED
 }

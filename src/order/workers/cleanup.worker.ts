@@ -36,10 +36,20 @@ export class cleanupWorker extends WorkerHost {
   async process(job: Job, token?: string): Promise<any> {
     const orders = await this.prisma.order.findMany({
       where: {
-        status: 'PENDING',
-        createdAt: {
-          lt: new Date(Date.now() - 60000),
-        },
+        OR: [
+          {
+            status: 'PENDING',
+            createdAt: {
+              lt: new Date(Date.now() - 60000),
+            },
+          },
+          {
+            status: 'PROCESSING',
+            updatedAt: {
+              lt: new Date(Date.now() - 60000),
+            },
+          },
+        ],
       },
       include: {
         product: {
@@ -57,55 +67,45 @@ export class cleanupWorker extends WorkerHost {
 
     let failedOrders: string[] = [];
     let paidOrders: string[] = [];
-    let failedPayments: any[] = [];
-    let quantities = {};
 
-    await Promise.all(
-      orders.map(async (order) => {
-        if (order.payment?.status == 'PAID') {
-          paidOrders.push(order.id);
-        } else {
-          failedOrders.push(order.id);
-          if (order.payment) {
-            failedPayments.push(order.payment.id);
-          }
-          const redisKey = 'stock:' + order.product.id;
-          quantities[redisKey] = (quantities[redisKey] ?? 0) + order.quantity;
-        }
-      }),
-    );
-    await this.prisma.$transaction(async (tx) => {
-      await tx.order.updateMany({
-        where: {
-          id: {
-            in: failedOrders,
-          },
-        },
-        data: {
-          status: 'FAILED',
-        },
-      });
-      await tx.order.updateMany({
-        where: {
-          id: {
-            in: paidOrders,
-          },
-        },
-        data: {
-          status: 'PAID',
-        },
-      });
-      await tx.payment.updateMany({
-        where: {
-          id: {
-            in: failedPayments,
-          },
-        },
-        data: {
-          status: 'FAILED',
-        },
-      });
+    orders.forEach((order) => {
+      if (order.payment?.status == 'PAID') {
+        paidOrders.push(order.id);
+      } else {
+        failedOrders.push(order.id);
+      }
     });
+
+    const cutoff = new Date(Date.now() - 60000);
+
+    const updatedRows = await this.prisma.$transaction(async (tx) => {
+      const rows = await tx.order.updateManyAndReturn({
+        where: {
+          id: { in: failedOrders },
+          OR: [
+            { status: 'PENDING' },
+            { status: 'PROCESSING', updatedAt: { lt: cutoff } },
+          ],
+        },
+        data: { status: 'FAILED' },
+        select: { id: true, quantity: true, productId: true },
+      });
+
+      await tx.order.updateMany({
+        where: { id: { in: paidOrders }, status: 'PROCESSING' }, // <- guard was missing
+        data: { status: 'PAID' },
+      });
+
+      return rows;
+    });
+
+    let quantities = {};
+    updatedRows.forEach((updatedOrder) => {
+      const redisKey = 'stock:' + updatedOrder.productId;
+      quantities[redisKey] =
+        (quantities[redisKey] ?? 0) + updatedOrder.quantity;
+    });
+
     let keys = Object.keys(quantities);
 
     if (keys.length > 0) {

@@ -79,7 +79,7 @@ This session, the user moved `guards/`, `interceptors/`, `filters/`, `decorators
 - `PrismaExceptionFilter` (global) — catches `PrismaClientKnownRequestError`, maps Prisma codes to HTTP responses
 - Registered BEFORE GlobalExceptionFilter so it takes priority
 - Codes handled: P2025 (404), P2002 (409), P2003 (400), P2000 (400)
-- **Known unfixed bug**: `GlobalExceptionFilter` assumes `exception.getResponse()` is always `{ message: string }`. This breaks for exceptions whose response body is a raw string (e.g. Nest's old `ThrottlerException`, before it was removed) or an object with a different shape (e.g. the custom `ValidationPipe` exceptionFactory's `{ success, errors }`). In both cases `data.message` is `undefined`, and `JSON.stringify` silently drops the key entirely — client sees `{"success":false}` with zero information about what went wrong. Not yet fixed; worth doing since it was actively confusing during rate-limiter debugging this session.
+- **Message-swallowing bug — FIXED (2026-07-14)**: `GlobalExceptionFilter` used to assume `exception.getResponse()` is always `{ message: string }`. That broke for exceptions whose response body is a raw string (e.g. Nest's old `ThrottlerException`) or an object with a different shape (e.g. the custom `ValidationPipe` exceptionFactory's `{ success, errors }`) — `data.message` came back `undefined` and `JSON.stringify` silently dropped the key, so clients saw `{"success":false}` with zero information. Now handles both shapes.
 
 ### Validation
 - `ValidationPipe` global with `whitelist: true`, `transform: true`
@@ -140,6 +140,7 @@ This session, the user moved `guards/`, `interceptors/`, `filters/`, `decorators
 ### Rate Limiting — COMPLETE, custom-built to replace `@nestjs/throttler`
 Built this session specifically as a learning exercise (sliding-window-log algorithm, self-implemented). `@nestjs/throttler` and its `ThrottlerModule`/`ThrottlerGuard` registration were fully removed from `app.module.ts`.
 
+- **⚠️ CURRENTLY SHORT-CIRCUITED**: `canActivate` is a bare `return true;` and the real implementation is commented out directly above it in `rateLimit.guard.ts`. This is **deliberate**, for load-testing convenience — not a forgotten TODO. Re-enable when load testing stops being the active concern.
 - **`RateLimitGuard`** (`src/common/guards/rateLimit.guard.ts`) — registered globally via `{ provide: APP_GUARD, useClass: RateLimitGuard }` in `AppModule`. Requires `GuardModule` imported into `AppModule` (for `TokenService` — `RedisModule`'s `'REDIS_CLIENT'` is already global so needed no extra import).
 - **Algorithm — sliding window log via Redis sorted sets + one Lua script**: `ZREMRANGEBYSCORE` (trim entries older than the window) → `ZADD` (score = `Date.now()`, member = `randomUUID()`, so concurrent requests never collide onto one entry) → `PEXPIRE` → `ZCARD` (return count), all as one atomic `EVAL` call. If count exceeds the limit, throw `HttpException('Too many requests', HttpStatus.TOO_MANY_REQUESTS)` (no built-in `TooManyRequestsException` exists in `@nestjs/common` — confirmed by checking `node_modules/@nestjs/common/exceptions/`).
 - **Keying — hybrid, decided deliberately**: `req.user?.id` if a valid access token is present, else `req.ip`. Chosen over pure-IP because FluxBuy's core scenario is many legitimate buyers hitting the same drop simultaneously — if they share a network (dorm wifi, office NAT), IP-only limiting would throttle real buyers against each other.
@@ -157,32 +158,70 @@ Built this session specifically as a learning exercise (sliding-window-log algor
 - **Bug fixed this session**: the `catch` block for the `P2002` (duplicate `orderId`) case used to fall through into an unconditional `throw new InternalServerErrorException(...)` regardless of the existing payment's status — meaning a retry after a `FAILED` payment could never actually retry the charge, it just always 500'd. Fixed by properly scoping the throw to an `else` (only for genuinely unexpected errors), letting the `FAILED`-status case fall through to `record = existingPayment` and actually attempt `callPaymentProvider` again.
 - **Important limitation to remember**: this "provider" is not a durable external system — `callPaymentProvider` is a `setTimeout` + `Math.random()` living inside the same Node process. If the process crashes before it resolves, there is no external system to later "ask what happened" — the true outcome is genuinely gone. This shaped the reconciliation worker's design (see below): it can't recover truth for these cases, only apply a conservative default policy.
 
-### Order — COMPLETE, this session's main build
+### Order — the async pipeline (redesigned 2026-07-16/17)
 `src/order/` — the actual core domain FluxBuy exists to exercise (concurrency, atomicity, idempotency under a flaky payment dependency).
 
-- **Design doc**: `docs/superpowers/specs/2026-06-15-drop-purchase-flow-design.md` originally scoped a deliberately naive first pass (non-atomic check-then-decrement, meant to be stress-tested into overselling, then fixed in a separate "reinforce" pass). What actually got built skipped straight to the reinforce-level atomic fix and the `Payment` table the doc had explicitly deferred — the one genuinely-still-open item from the doc (client↔backend idempotency, i.e. double-click/retry creating two separate orders) is what most of this session's work addressed.
+**The architectural shape, stated once:** Redis is the live source of truth for everything on the hot path (stock, idempotency). Postgres is an **async projection** — it is never written synchronously for stock, and `Product.quantity` in Postgres lags reality by up to 60s by design. Any correctness check (tests, manual inspection) must read `stock:<productId>` from Redis, not `Product.quantity` from Postgres.
+
+This replaced an earlier synchronous design (idempotency lock → DB pending-order guard → `tx.product.update` reservation → inline `chargeCard` → second transaction). That version topped out around **~70 concurrent buyers**; the current one has been load-tested at **900 concurrent winners with zero overselling**.
+
+- **Design doc**: `docs/superpowers/specs/2026-06-15-drop-purchase-flow-design.md` — historical, describes the original naive-then-reinforce plan. Superseded by everything below.
 - **Route**: `POST /order/` (`JwtGuard`), body validated via `OrderDto` (`productId`, `quantity` with `@Min(1)`, nested `cardDetails: CardDetailsDto` via `@ValidateNested()` + `@Type(() => CardDetailsDto)`, client-supplied `idempotencyKey: string`).
-- **`OrderService.placeOrder` flow**, in order:
-  1. **Idempotency-key lock** — `redis.set('order:lock:'+idempotencyKey, 1, 'EX', 2, 'NX')`, atomic acquire. If not acquired, another request with the *same* key is already in flight → `pollForRequest(key)`: polls every 500ms for up to 10 retries (~5s), returns the real cached result once available (`JSON.parse`d), or throws after exhausting retries. Sentinel value while in-progress is the literal `1` (poll checks `data !== '1'`, not a string like `'pending'` — this mismatch was an actual bug hit and fixed mid-session).
-  2. **Watchdog**: `setInterval` every 1s re-extends the lock's 2s TTL while work is ongoing; cleared in a single `finally` block covering both success and every error exit path (an earlier draft only cleared it in `catch`, silently leaking the interval on every successful order — the fix was moving cleanup into `finally`, not duplicating it in both branches).
-  3. **DB-level pending-order guard** — `prisma.order.findFirst({ where: { userId, productId, status: 'PENDING' } })`, checked *after* the Redis lock resolves (deliberately — checking this first would incorrectly reject a genuine same-key retry that the lock should have handled via poll-and-return instead). Catches a different case than the lock: a *new* `idempotencyKey` submitted while a *previous, unrelated* attempt for the same product is still unresolved (crashed, or just slow). Non-atomic check-then-act, but accepted as low-stakes since the atomic stock decrement underneath still prevents real overselling regardless. On hit, writes the existing order to the Redis key before returning (so a same-key retry of *this specific* request gets the fast cached path too).
-  4. **Atomic stock reservation** (`orderProduct()` helper, module-level function in `order.service.ts`) — one conditional `tx.product.update` with `where: { id, quantity: { gte: quantity }, dropTime: { lt: new Date() } }` folds existence + stock + drop-time-passed into a single atomic check. On `P2025` (zero rows matched), re-fetches by `id` alone to disambiguate: missing → `NotFoundException`; `dropTime > now` → `BadRequestException` ("hasn't dropped yet"); otherwise → `BadRequestException` ("insufficient quantity"). **Gotcha hit twice this session**: the `dropTime` comparison direction is easy to get backwards (correct is `>` for "still in the future" = not dropped yet) — got inverted once in an early pre-check, fixed, then reintroduced in this disambiguation logic during a refactor, caught and fixed again.
-  5. **Payment call** — `paymentService.chargeCard(...)`, outside any transaction (so a slow/flaky payment call doesn't hold DB locks).
-  6. **Second transaction** — restores stock (`increment`) if `status === 'FAILED'`, then finalizes `order.status` to whatever `chargeCard` returned, unconditionally (an earlier draft only updated status inside the `FAILED` branch, silently leaving successful orders stuck at `PENDING` forever — fixed).
-  7. Final result written to the Redis key (`EX 10`) so late-arriving retries/polls get the real outcome instead of nothing.
-- **Verified under real concurrent load**: `scripts/order-test.js` (50 buyers racing 20 units) — exactly 20 reservations succeeded, 30 correctly rejected with "insufficient quantity", and `initialStock - PAID - PENDING == finalStock` held exactly after failed payments restored their share. No overselling, no stock drift.
 
-### Order Reconciliation Worker — COMPLETE
-`src/order/cleanupWorker.ts` (kept in `order/`, not `common/workers/`, since this logic is permanently order-specific — see folder reorg note above). Addresses the "payment limbo" gap the original design doc named and deferred: a server crash between transaction 1 (stock reserved, order `PENDING`) and transaction 2 leaves a stuck order with no in-process owner left to finish it.
+#### `OrderService.placeOrder` flow (request path — returns in ms, webhook-style)
+1. **Idempotency-key lock** — `redis.set('order:lock:'+idempotencyKey, 1, 'EX', 2, 'NX')`, atomic acquire. If not acquired, another request with the *same* key is already in flight → `pollForRequest(key)`: polls every 500ms for up to 10 retries (~5s), returns the real cached result once available (`JSON.parse`d), or throws. Sentinel while in-progress is the literal `1` (poll checks `data !== '1'` — a mismatch here was a real bug once).
+2. **Watchdog** — `setInterval` every 1s re-extends the lock's 2s TTL; cleared in a single `finally` covering success and every error path.
+3. **One consolidated Postgres read** — `product.findUnique({ where: { id }, select: { price, dropTime, quantity, orders: { where: { userId, status: 'PENDING' }, take: 1 } } })`. Fetches the product *and* the user's existing pending order in one round-trip; Prisma resolves the relation filter as a join, so it's one connection checkout instead of two. **Gotcha**: `if (product.orders)` is always truthy — Prisma returns `[]`, not `null`. Must check `product.orders[0]`.
+4. **Drop-time check** — `product.dropTime > new Date()` means *not yet dropped* → reject. (This comparison has been inverted three separate times in this project. Say the sentence out loud — "has it dropped" = "dropTime is in the past" — and match the operator to it.)
+5. **Cold-key population** — single atomic `SET stock:<productId> <quantity> EX 120 NX`. Works because step 3 already gave *every* concurrent request its own copy of `quantity`, so there's no gap between "someone claims the population slot" and "the value exists" for others to poll. The old two-step sentinel-then-overwrite dance (and its `pollForQuantity` helper) is deleted.
+6. **Atomic stock reservation** — `REDIS_STOCK_RESERVE_LUA`: reads current stock, and if `>= reserve_amount`, refreshes the key's TTL to 120s **and** `DECRBY`s, all in one atomic call. The TTL refresh means continuous purchase activity keeps the key alive indefinitely; it only lapses after a genuine lull. Returns `-1` on insufficient stock.
+7. **On insufficient stock** — `notifyRequest.upsert` (restock waitlist, see below), then `BadRequestException`.
+8. **Mark dirty + create order** — `redis.sadd('sync:products:stock', productId)`, then `order.create(...)` as `PENDING`. Wrapped in a `try/catch` that restores Redis stock on failure. **The scope of that try/catch is deliberate and was gotten wrong twice**: it must cover exactly "a real `Order` row does not exist yet" — start it before the drop-time check (the Lua reservation has already run by then) and end it right after `order.create`. Any wider and a failure *after* the row committed would restore stock a second time, since `cleanupWorker` will also reconcile that same order later — a genuine double-credit path.
+9. **Enqueue payment + return** — write the order to the Redis idempotency key (`EX 10`), `paymentQueue.add('charge-card', ...)`, return the `PENDING` order immediately. **Postgres is touched exactly twice per winning request** (one read, one insert), and never for stock.
 
-- **BullMQ repeatable job**: `@Processor('order-cleanup')` extends `WorkerHost`; `onModuleInit()` calls `cleanupQueue.add('cleanup-job', {}, { repeat: { every: 10_000 } })` once at startup (BullMQ de-dupes repeatable jobs by config, safe to call every boot). Queue registered via `BullModule.registerQueue({ name: 'order-cleanup' })` in `OrderModule`; the worker class itself must *also* be listed in `OrderModule`'s `providers` — registering the queue alone doesn't register the processor (this was missed once, silently making the whole job dead code).
-- **Policy — conservative default, not true recovery**: since the mock payment provider has no durable memory beyond its own process (see Payment section), the worker can't "ask what really happened" for a payment that never resolved. Instead: `findMany` orders `PENDING` for longer than 60s (comfortably past the payment provider's max possible delay), and for each, check the `Payment` row's status — if `PAID`, finalize the order as `PAID` (handles: payment actually succeeded, crash happened before the second transaction could record it); otherwise (payment `FAILED`, still `PENDING`, or no `Payment` row exists at all), finalize as `FAILED` and restore stock. Also opportunistically flips the `Payment` row to `FAILED` via `updateMany` (safe no-op if no row exists) for debugging consistency, though nothing else currently reads that field for a finalized order.
-- **Concurrency handling for the batch itself**: `Promise.all(orders.map(async (order) => { try { return await this.prisma.$transaction(...) } catch (e) { console.error(e) } }))`. Two distinct bugs were hit getting here, both real lessons: (1) `orders.forEach(...)` with an un-returned `$transaction(...)` call inside — `forEach` discards callback return values entirely regardless of `async`, so nothing was ever actually awaited, and any rejection became an unhandled promise rejection risking a process crash; (2) switching to `Promise.all(orders.map(...))` without `return`ing the transaction call inside the callback has the *identical* bug in a different disguise — `Promise.all` needs the callback to actually hand back a promise. The final fix: `return await` *inside* the `try` so the `catch` genuinely wraps the real async work (per-order errors get caught and logged instead of crashing the batch or escaping as unhandled rejections), while `Promise.all` never short-circuits because each mapped promise always resolves regardless of its own internal outcome.
+#### `PaymentWorker` — `src/order/workers/payment.worker.ts`
+`@Processor('payment', { concurrency: 10 })`. Takes payment fully off the request path.
+- **Claim first (2026-07-24).** Before charging, atomically `updateMany({ where: { id, status: 'PENDING' }, data: { status: 'PROCESSING' } })`. If `count === 0`, another actor (cleanupWorker) already handled this order — **return immediately, do not charge**. This is the line that closes the race: `chargeCard` only ever runs for the worker that won the claim.
+- Then `chargeCard(...)`, then a **guarded finalize**: `updateMany({ where: { id, status: 'PROCESSING' }, data: { status } })`. The irreversible side effects — `redis.incrby(stockKey, quantity)` on `FAILED` and `notifyWaiters(productId)` — run **only if `count !== 0`** and **after** the DB write, deliberately *outside* any Postgres transaction (Redis doesn't roll back, so a rolled-back tx must never leave stock restored; a crash after commit under-restores, which is the conservative direction).
+- Writes the final order — re-read via `findUnique`, so it reports the true state whether this worker or cleanup won — to the Redis idempotency key (`EX 10`).
+- Owns `notifyWaiters()` (moved here 2026-07-16; now uses `this.prisma`, no longer a `tx` param) — finds `NotifyRequest` rows whose `quantity <= product.quantity`, bulk-enqueues `notify-email` jobs, deletes the rows.
+
+#### `SyncWorker` — `src/order/workers/sync.worker.ts`
+`@Processor('sync-queue')`, BullMQ repeatable job every 60s. This is what makes Postgres a projection instead of a source of truth.
+- Drains the `sync:products:stock` dirty set and writes `Product.quantity = <current stock:<id> value>` back to Postgres.
+- Uses an atomic **swap-to-working-set** pattern (`REDIS_CLONE_SET_LUA`: `SMEMBERS` + `SADD` into `temp:products:stock` + `DEL` original, one script) rather than "read the set, then remove what you processed." The latter has a real race: a new write can re-dirty an entry between your read and your removal, and you'd clear the flag for an update you never synced.
+- **Crash recovery**: `process()` first reads any leftover `temp:products:stock` members from a previous aborted run, then does this cycle's swap, and syncs both — nothing is silently dropped.
+
+#### `cleanupWorker` — `src/order/workers/cleanup.worker.ts`
+`@Processor('order-cleanup')`, BullMQ repeatable job every 10s. The reconciliation safety net for orders whose `PaymentWorker` job never resolved (crash, dead worker, or a job stuck behind a long queue backlog).
+- **Two-state scan (2026-07-24).** One `findMany` with an `OR`: orders `PENDING` with `createdAt` > 60s old (never picked up), **or** orders `PROCESSING` with `updatedAt` > 60s old (a worker claimed it then stalled/died mid-charge — `updatedAt` is the claim time). The `PROCESSING` branch is the crash-orphan sweep that the new `PENDING → PROCESSING` claim made necessary.
+- **Policy — conservative default, not true recovery.** The mock provider has no durable memory (see Payment section), so per order: `Payment` row `PAID` → finalize `PAID`; anything else → finalize `FAILED` and restore stock.
+- **Atomic claim via `updateManyAndReturn`** (Prisma 6.2+/7, Postgres `UPDATE ... RETURNING`). The FAILED transition is `updateManyAndReturn({ where: { id: { in: failedIds }, OR: [{ status: 'PENDING' }, { status: 'PROCESSING', updatedAt: { lt: cutoff } }] }, data: { status: 'FAILED' }, select: { id, quantity, productId } })`. Stock is restored (`+quantity`) **only for the rows it returns** — the ones it actually flipped — never from the scan. This is the counterpart to PaymentWorker's claim: if a worker grabbed an order into `PROCESSING` in the window between scan and update, the guard doesn't match it, it isn't returned, and its stock is left alone. The `updatedAt < cutoff` on the `PROCESSING` branch is load-bearing — it stops cleanup failing a *freshly*-claimed order out from under a live worker (fresh claim = recent `updatedAt`; dead orphan = old `updatedAt`). The `PAID` transition is a separate `updateMany` guarded on `status: 'PROCESSING'`.
+- **Why `RETURNING` and not plain `updateMany`**: `updateMany` returns only a count, so you can't tell *which* rows you won — and restoring stock from the stale scan double-restores any order a worker rescued in the window. Raw `UPDATE ... RETURNING` was the first draft; `updateManyAndReturn` is the same thing through the query builder (no enum casts, no `ANY`-binding, `@updatedAt` still fires), Postgres-only.
+- `REDIS_INCREMENT_LUA` (pipelined) checks `EXISTS` before `INCRBY` — restoring into an expired key would resurrect it with a wrong partial value, so an expired key means "skip; next cold-read repopulates from Postgres."
+
+### ✅ FIXED + VERIFIED (2026-07-24): the PaymentWorker / cleanupWorker race
+Previously both workers finalized orders with **unconditional** writes keyed only by `id`, so whichever ran second silently clobbered the first. Under sustained load (a payment job sitting unprocessed past cleanup's 60s threshold) this caused either a **double stock-restore** (cleanup fails+restores an order, then the worker processes the same job, charges for real, and restores again) or a **real oversell** (worker flips a cleanup-released order back to `PAID`).
+
+**The fix — one idea:** the claim on an order lives in `Order.status`, arbitrated by an added `PROCESSING` state. Every actor claims-before-acting via a conditional write and checks whether it won (details in the PaymentWorker/cleanupWorker sections above). No second data store, no Redis set to keep in sync — lose Redis and stock counters rebuild from Postgres; the order state machine keeps running. This was chosen over a two-Redis-set (`order:pending` / `order:processing` with `SMOVE`) design because that adds a second source of truth that fails closed the instant Redis blinks, and needs the same crash-orphan sweep anyway.
+
+**Verified** with `scripts/order-race-test.js` (400 buyers, 400 stock; queue starvation forces the collision — ~4 payments/sec drain means the queue tail ages past 60s while still queued). Result: **127 orders genuinely swept by cleanup while their payment job was still queued** (FAILED with no `Payment` row — the "race fingerprint", proving the window really opened), the payment worker declined all 127 on its `count 0` claim, and final accounting was exact: `redisStock(192) + paidUnits(208) = 400`, zero oversell, nothing left non-terminal.
+
+**One path proven-by-reasoning, not by test:** the `PROCESSING`-collision (a worker stalls >60s mid-charge and cleanup sweeps it out from under it). The guards are symmetric for it, but the test couldn't trigger it because `chargeCard` is only 1-4s, so no worker ever aged to 60s in `PROCESSING`. Forcing it needs a deliberately slowed provider + a server restart.
+
+**Required a DB migration that was initially missed** — see the recurring-mistakes note on `prisma generate` ≠ migrate. `PROCESSING` was added to the schema and the client regenerated (so it compiled and ran), but the Postgres enum wasn't altered; both workers threw `invalid input value for enum "orderStatus": "PROCESSING"` on *every* job until `20260724120000_add_processing_order_status` was applied via `migrate deploy`. The first race-test run caught this — a green typecheck did not.
+
+### Restock waitlist — COMPLETE (2026-07-14)
+Notify-and-race pattern. When a buyer hits insufficient stock, `placeOrder` upserts a `NotifyRequest` (`@@unique([userId, productId])`). When stock is later restored by a failed payment, `PaymentWorker.notifyWaiters()` emails everyone whose requested `quantity` now fits and deletes those rows. Deliberately a *race*, not a reservation — being notified doesn't hold stock.
 
 ### Testing tooling
 - `scripts/cache-test.js` — cache stampede load test (200-concurrent burst, cold vs warm timing, throughput stats). Known gap: `clearDb()` doesn't flush Redis, only Postgres, so repeated runs can show misleadingly "already warm" results.
-- `scripts/order-test.js` — order/stock-safety load test: clears DB (`Payment → Order → Token → Product → User`, FK-safe order), signs up N buyers, creates one contested-stock product, waits past its drop time, fires all buyers' `buy(1)` concurrently, then verifies via direct DB read that `initialStock - PAID - PENDING == finalStock` and stock never went negative. Concurrency is a CLI arg (defaults to 50).
-- Both scripts required temporarily bumping `AuthController`'s signup rate limit (was `@Throttle`, now `@RateLimit`) during the run, then reverting it back afterward — a recurring gotcha since signup is the seed step for both scripts and both scripts do many signups quickly.
+- `scripts/order-test.js` — order/stock-safety correctness test: clears DB, signs up N buyers, creates one contested-stock product, waits past its drop time, fires all buyers' `buy(1)` concurrently, verifies no overselling. Concurrency is a CLI arg (defaults to 50).
+- `scripts/order-loadtest.js` — the high-concurrency version. `verify()` reads `stock:<productId>` **from Redis directly** (has its own `ioredis` client) as the real correctness check, since Postgres's `Product.quantity` is now only informational and lags up to 60s.
+- `scripts/order-race-test.js` (2026-07-24) — **forces the PaymentWorker/cleanupWorker collision** rather than measuring throughput. Fires N winning orders (stock = buyers so all reserve), starving the payment queue so its tail ages past cleanup's 60s threshold while still queued. Polls until every order is terminal, then asserts `redisStock + paidUnits === initialStock`, zero oversell, nothing non-terminal. Prints a **"race fingerprint"**: FAILED orders with no `Payment` row were swept by cleanup mid-queue (proves the race actually fired) vs FAILED-by-provider. Needs ~300+ buyers and a few minutes — the 60s threshold can't be rushed without editing the worker. Verified the fix at 400 buyers (127 cleanup sweeps, exact accounting).
+- `scripts/signup-flood.js` — signup throughput probe.
+- **FK-safe `clearDb()` order**: `NotifyRequest → Payment → Order → Token → Product → User`. Both order scripts were once missing `notifyRequest.deleteMany()`, which silently blocked `Product` deletion once the waitlist feature started creating rows.
+- All scripts need `AuthController`'s signup rate limit temporarily raised — signup is the seed step and they do many, fast. Currently moot while `RateLimitGuard` is short-circuited (see Rate Limiting).
 
 ## Prisma Schema
 
@@ -201,11 +240,15 @@ Built this session specifically as a learning exercise (sliding-window-log algor
 ### Order model
 - `id`, `quantity` (Int), `totalAmount` (Int), `status` (enum `orderStatus`, default `PENDING`)
 - `productId` (FK to Product), `userId` (FK to User), `payment Payment?`
-- `orderStatus`: enum `PENDING | PAID | FAILED`
+- `orderStatus`: enum `PENDING | PROCESSING | PAID | FAILED` — `PROCESSING` added 2026-07-24 (migration `20260724120000_add_processing_order_status`); it is the "a worker owns this order and is charging" claim state that arbitrates the PaymentWorker/cleanupWorker race.
 
-### Payment model (added this session, migration: `20260713072915_added_payment_model`)
+### Payment model (migration: `20260713072915_added_payment_model`)
 - `id`, `idempotencyKey` (unique), `status` (enum `paymentStatus`, default `PENDING`), `amount` (Decimal), `orderId` (unique FK to Order)
 - `paymentStatus`: enum `PENDING | PAID | FAILED`
+
+### NotifyRequest model (restock waitlist)
+- `id`, `quantity` (Int), `userId` (FK to User), `productId` (FK to Product)
+- `@@unique([userId, productId])` — one outstanding waitlist entry per user per product, which is what makes `placeOrder`'s `upsert` work
 
 ## File Structure
 ```
@@ -216,8 +259,6 @@ src/
     auth.controller.ts / auth.service.ts / auth.module.ts
   user/
     user.controller.ts / user.service.ts / user.module.ts
-  token/
-    token.service.ts / token.module.ts
   product/
     dto/*.dto.ts
     product.controller.ts / product.service.ts / product.module.ts
@@ -226,8 +267,13 @@ src/
   order/
     dto/order.dto.ts (OrderDto, CardDetailsDto)
     order.controller.ts / order.service.ts / order.module.ts
-    cleanupWorker.ts   <- reconciliation worker, kept here (order-specific, not common/)
+    workers/           <- all order-specific, deliberately NOT in common/workers/
+      cleanup.worker.ts   (reconciliation, every 10s)
+      payment.worker.ts   (charge + finalize, concurrency 10)
+      sync.worker.ts      (Redis stock -> Postgres projection, every 60s)
   common/
+    token/
+      token.service.ts / token.module.ts   <- moved here from src/token/
     prisma/
       prisma.service.ts / prisma.module.ts (Global)
     redis/
@@ -252,22 +298,38 @@ src/
 scripts/
   cache-test.js
   order-test.js
+  order-loadtest.js
+  order-race-test.js   <- forces the PaymentWorker/cleanupWorker collision
+  signup-flood.js
+Dockerfile / entrypoint.sh / docker-compose.yaml
 ```
 
-## Next Session Plan
-Order module + reconciliation worker are done and verified. Options for next session, roughly in likely priority order:
+## Deployment
+Dockerized 2026-07-15: multi-stage `Dockerfile`, `entrypoint.sh` (waits for Redis + Postgres, runs `prisma migrate deploy`, then `exec`s the app), `docker-compose.yaml`. All connection config is env-driven with localhost fallbacks (`PG_HOST`, `PG_PORT`, `PG_USER`, `PG_PASSWORD`, `PG_DATABASE`, Redis likewise).
 
-1. **`GlobalExceptionFilter`'s message-swallowing bug** — fix the `data.message` assumption to handle a raw-string response body and the custom `ValidationPipe` `{ success, errors }` shape, so error responses stop silently losing their content. Found during rate-limiter debugging, not yet fixed.
-2. **Pick a new "build to learn" primitive**, mirroring how the cache interceptor and rate limiter were each chosen as focused learning exercises. Floated but not yet started: replacing BullMQ with a hand-built Redis-list (`RPUSH`/`BLPOP`) worker queue — flagged as a legitimately interesting distributed-systems exercise (crash-safe delivery needs `BRPOPLPUSH`/`LMOVE` into a processing list, not naive `BLPOP`) but deliberately deferred as its own separate design pass, not bundled into the order work.
-3. **Small cleanups accumulated this session** (low priority, pick up opportunistically):
-   - `cvc: number` on `CardDetailsDto` loses leading zeros — consider `string` instead
-   - `RateLimitGuard` import left unused in `auth.controller.ts` after redundant `@UseGuards` calls were removed
-   - `cleanupWorker` class name is lowercase (`cleanupWorker`), inconsistent with the rest of the codebase's `PascalCase` convention
+## Performance notes & the hardware confound
+- **Load-test result**: 1000 buyers / 900 stock → **900 genuine concurrent winners, zero request failures, exact stock accounting** (verified against Redis). Avg latency ~6-7s at that scale.
+- **That latency number is not trustworthy as an absolute.** The test machine is an Intel i7-7600U — **2 physical cores / 4 logical threads** — running Postgres, Redis, the Node app, *and* the autocannon client all on those same 4 threads.
+- **More Prisma connections is not always faster here.** Measured at 500-concurrency/450-stock: pool `30` → 3004ms avg, pool `60` → **4302ms** (worse), pool `10` → **2816ms** (best). Past a point, extra connections just add OS context-switching with no real cores to run on. Landed on `max: 10` in `prisma.service.ts`, which roughly matches the `(2 × cores) + spindles` heuristic for this box (≈5-9).
+- **To get trustworthy absolute numbers**, the load generator and the server need to be on separate, non-shared hardware. Cheapest path discussed (not yet done): a short-lived cloud VM using the existing Dockerfile/compose, with autocannon still run from the laptop against its public IP.
+
+## Next Session Plan
+
+1. **PaymentWorker / cleanupWorker race — DONE + VERIFIED (2026-07-24).** See the ✅ section under Order. Was the only known correctness gap; the primary (PENDING) collision is verified. *Optional follow-up:* force the `PROCESSING`-collision path (worker stalls >60s mid-charge) with a deliberately slowed `chargeCard` + server restart — currently proven-by-reasoning only.
+2. **General cleanup/wrap-up pass on `order.service.ts`** — scope not yet defined.
+3. **Pick a new "build to learn" primitive**, mirroring how the cache interceptor and rate limiter were each chosen as focused exercises. Floated, deliberately deferred as its own design pass: replacing BullMQ with a hand-built Redis-list worker queue (crash-safe delivery needs `BRPOPLPUSH`/`LMOVE` into a processing list, not naive `BLPOP`).
+4. **Small cleanups** (low priority, opportunistic):
+   - Dead `Prisma` import in `payment.worker.ts` (left over after `notifyWaiters` dropped its `tx` param)
+   - `cvc: number` on `CardDetailsDto` loses leading zeros — should be `string`
+   - `cleanupWorker` class name is lowercase, inconsistent with the codebase's `PascalCase`
+   - `'Order creatin failed: '` typo in `order.service.ts`
+   - Re-enable `RateLimitGuard`'s real `canActivate` once load testing is done
    - Uninstall unused `@nestjs/cache-manager` / `cache-manager-redis-yet` packages
    - `scripts/cache-test.js`'s `clearDb()` doesn't flush Redis
-   - `getSingpeProduct` method name typo in `product.controller.ts` (cosmetic)
+   - `getSingpeProduct` method name typo in `product.controller.ts`
    - Dead `Redirect` import in `auth.service.ts`
-4. **Longer-term, explicitly-accepted gaps** (not blockers, revisit only if the project's goals shift): single-Redis-instance locking everywhere (idempotency lock, cache lock, rate limiter) with no Redlock-style quorum; no automated test suite; no observability/alerting if the reconciliation worker itself silently starts failing; the mock payment provider's fundamental non-durability (no real "ask what happened" is possible, by design).
+   - `RedisModule`'s `new Redis()` takes no config — not env-wired like Prisma is
+5. **Longer-term, explicitly-accepted gaps** (not blockers): single-Redis-instance locking everywhere with no Redlock-style quorum; no automated test suite; no observability/alerting if a worker silently starts failing; the mock payment provider's fundamental non-durability (by design); no cache invalidation-on-write (TTL-only).
 
 ## Key Decisions & Notes
 - Verification/reset tokens: raw `randomBytes(32)` stored as SHA-256 hash in DB (not JWT)
@@ -296,3 +358,17 @@ Order module + reconciliation worker are done and verified. Options for next ses
 - **ioredis's `.set()` takes positional Redis-command-style args**, not an options object — `redis.set(key, value, 'EX', seconds, 'NX')`.
 - **Redis Lua scripting via `EVAL`**: `KEYS[]`/`ARGV[]` split lets Redis Cluster route by key upfront; `numkeys` tells `EVAL` how many following args are keys before the rest fall into `ARGV`.
 - **Prisma 7 with `@prisma/adapter-pg` requires `new PrismaClient({ adapter })`** — no `url` in `schema.prisma`, connects via driver adapter instead.
+
+## Recurring mistake classes — check these by reflex
+These have each bitten **three or more times** in this project, in different disguises each time. They are listed as reflexes, not history.
+
+- **A new `@Processor` class must be in a module's `providers` array.** Registering the queue with `BullModule.registerQueue` is a *separate* thing and is not enough. Forgetting it makes the worker silently dead code — no error, no log, the queue just fills. Hit **three times**: `cleanupWorker`, then `PaymentWorker` and `SyncWorker` both at once. Any time you add a `@Processor`, grep for the class name in a `providers:` array before doing anything else.
+- **`forEach` can never be awaited**, async callback or not — it discards return values unconditionally. But the sneakier variant is `Promise.all(xs.map(...))` where the mapped callback doesn't `return` the promise, or a `.map()` that isn't wrapped in `Promise.all` at all — same bug, different disguise. Hit **four times** (rate limiter batch, `cleanupWorker` reconciliation, then `syncProducts` twice in one sitting). Symptom: cleanup/`del` runs before the real work finishes.
+- **`dropTime` comparison direction.** Inverted **three times**. The fix is verbal, not mnemonic: say *"has it dropped?" = "is dropTime in the past?"*, then write the operator to match that sentence. Never type it from memory.
+- **Module wiring generally** — module in `providers` instead of `imports`, a casing typo in a `providers`/`exports` list, a provider whose own deps aren't resolvable from that module's `imports`. Recurred across `OrderModule`↔`PaymentModule`, `rateLimitGuard` in `GuardModule`, and the workers above.
+- **Lua is not JavaScript.** `else` not `els`, `{}` not `[]` for an empty table, `#t` for length. A syntax error makes `redis.eval` throw on *every* call — and if the caller wraps it in a try/catch that only logs, the worker looks like it's running fine while doing absolutely nothing. Both of these happened in `SyncWorker`.
+- **Scope a compensating `catch` to exactly the window where the thing it compensates for hasn't been durably recorded yet.** Too wide → double-compensation once a reconciliation worker also handles the same record (real double-credit). Too narrow → a path that already consumed the resource exits without releasing it (real leak). Got this wrong in both directions, consecutively, on `placeOrder`'s stock restore.
+- **Prisma relation selects return `[]`, not `null`**, when nothing matches — so `if (result.relation)` is *always* truthy. Check `[0]` or `.length`.
+- **`update` vs `updateMany` on a no-match**: `update` throws `P2025`; `updateMany` silently returns `{ count: 0 }`. This distinction is load-bearing for any conditional "only act if still in expected state" write. When you need the *rows* you claimed (not just the count) — e.g. to restore stock for exactly what you flipped — use `updateManyAndReturn` (Prisma 6.2+/7, Postgres `UPDATE ... RETURNING`), not `updateMany`.
+- **`prisma generate` ≠ `prisma migrate`.** Editing `schema.prisma` and regenerating the client updates the *types* — so `tsc` passes and the app runs the new code — but does **nothing** to the database. A new enum value / column / table isn't there until a migration is applied. Symptom when missed: runtime `invalid input value for enum ...` / `column does not exist` on the first query that uses it, while everything compiled green. Hit 2026-07-24 with the `PROCESSING` enum value — both order workers threw on every job until `migrate deploy` ran. Reflex: added a value/field to the schema? create *and apply* the migration before testing, and remember a green typecheck says nothing about DB state.
+- **A typecheck is not a test.** `tsc --noEmit` proved `updateManyAndReturn` and the enum types resolved, and it was still 100% broken at runtime (missing migration). Compiling and behaving are different claims; only running it against real infra settles the second.

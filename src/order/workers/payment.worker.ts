@@ -4,7 +4,6 @@ import { Job, Queue } from 'bullmq';
 import Redis from 'ioredis';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { PaymentService } from '../../payment/payment.service';
-import { Prisma } from '@prisma/client';
 
 @Processor('payment', {
   concurrency: 10,
@@ -37,6 +36,17 @@ export class PaymentWorker extends WorkerHost {
     stockKey: string;
     key: string;
   }) {
+    const { count } = await this.prisma.order.updateMany({
+      where: {
+        id: data.order.id,
+        status: 'PENDING',
+      },
+      data: {
+        status: 'PROCESSING',
+      },
+    });
+    if (count == 0) return;
+
     const status = await this.paymentService.chargeCard(
       data.cardDetails.cardNumber,
       data.cardDetails.cvc,
@@ -46,29 +56,23 @@ export class PaymentWorker extends WorkerHost {
     );
 
     // status can be 'PENDING', 'FAILED' or 'PAID' we return the stock if 'FAILED' and then set the status of order accordingly.
-    const updatedOrder = await this.prisma.$transaction(
-      async (tx) => {
-        if (status == 'FAILED') {
-          await this.redis.incrby(data.stockKey, data.order.quantity);
-          await this.notifyWaiters(data.order.productId, tx);
-        }
-        return await tx.order.update({
-          where: {
-            id: data.order.id,
-          },
-          data: {
-            status: status,
-          },
-        });
-      },
-      { timeout: 15000 },
-    );
+    const { count: updatedCount } = await this.prisma.order.updateMany({
+      where: { id: data.order.id, status: 'PROCESSING' },
+      data: { status },
+    });
+    if (updatedCount !== 0 && status === 'FAILED') {
+      await this.redis.incrby(data.stockKey, data.order.quantity);
+      await this.notifyWaiters(data.order.productId); // now uses this.prisma internally
+    }
 
     // now we finally set the final value in the key for other polling requests.
-    await this.redis.set(data.key, JSON.stringify(updatedOrder), 'EX', 10);
+    const finalOrder = await this.prisma.order.findUnique({
+      where: { id: data.order.id },
+    });
+    await this.redis.set(data.key, JSON.stringify(finalOrder), 'EX', 10);
   }
-  async notifyWaiters(productId: string, tx: Prisma.TransactionClient) {
-    const product = await tx.product.findUnique({
+  async notifyWaiters(productId: string) {
+    const product = await this.prisma.product.findUnique({
       where: {
         id: productId,
       },
@@ -79,7 +83,7 @@ export class PaymentWorker extends WorkerHost {
     if (!product) return;
 
     let waitingUsers = (
-      await tx.notifyRequest.findMany({
+      await this.prisma.notifyRequest.findMany({
         where: {
           productId,
           quantity: {
@@ -107,7 +111,7 @@ export class PaymentWorker extends WorkerHost {
       };
     });
     await this.emailQueue.addBulk(waitingUsers);
-    await tx.notifyRequest.deleteMany({
+    await this.prisma.notifyRequest.deleteMany({
       where: {
         productId,
         quantity: {
