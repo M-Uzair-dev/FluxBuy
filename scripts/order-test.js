@@ -91,7 +91,6 @@ async function buy(token, productId, quantity) {
     idempotencyKey: `${token}-${productId}-${Date.now()}-${Math.random()}`,
     cardDetails: {
       cardNumber: '4242424242424242',
-      cvc: 123,
       expireDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
     },
   };

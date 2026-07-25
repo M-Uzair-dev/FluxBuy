@@ -24,7 +24,6 @@ export class PaymentWorker extends WorkerHost {
   async callPayment(data: {
     cardDetails: {
       cardNumber: string;
-      cvc: number;
       expireDate: Date;
     };
     order: {
@@ -49,7 +48,6 @@ export class PaymentWorker extends WorkerHost {
 
     const status = await this.paymentService.chargeCard(
       data.cardDetails.cardNumber,
-      data.cardDetails.cvc,
       data.cardDetails.expireDate,
       data.order.totalAmount,
       data.order.id,

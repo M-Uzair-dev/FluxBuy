@@ -11,4 +11,8 @@ export class GetProductsDto {
   @IsString()
   @IsOptional()
   next!: string;
+
+  @IsString()
+  @IsOptional()
+  search!: string;
 }

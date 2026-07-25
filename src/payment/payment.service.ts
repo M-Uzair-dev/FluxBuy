@@ -26,7 +26,6 @@ export class PaymentService {
 
   async chargeCard(
     cardNumber: string,
-    cvc: number,
     expireDate: Date,
     amount: number,
     orderId: string,

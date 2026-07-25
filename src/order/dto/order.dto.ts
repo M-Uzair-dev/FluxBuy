@@ -14,9 +14,6 @@ export class CardDetailsDto {
   @Type(() => Date)
   @IsDate()
   expireDate!: Date;
-
-  @IsNumber()
-  cvc!: number;
 }
 
 export class OrderDto {

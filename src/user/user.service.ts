@@ -113,4 +113,24 @@ export class UserService {
       },
     });
   }
+  updateUser(
+    userId: string,
+    name: string | undefined,
+    bio: string | undefined,
+    pfp: string | undefined,
+  ) {
+    return this.prisma.user.update({
+      where: {
+        id: userId,
+      },
+      data: {
+        name,
+        bio,
+        pfp,
+      },
+      omit: {
+        password: true,
+      },
+    });
+  }
 }

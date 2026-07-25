@@ -1,6 +1,7 @@
 // Run with env vars loaded, e.g.: node --env-file=.env scripts/cache-test.js
 const { PrismaClient } = require('@prisma/client');
 const { PrismaPg } = require('@prisma/adapter-pg');
+const Redis = require('ioredis');
 
 const BASE_URL = 'http://localhost:5000';
 const PRODUCT_COUNT = 5;
@@ -20,15 +21,21 @@ const pgUrl =
 
 const adapter = new PrismaPg({ connectionString: pgUrl });
 const prisma = new PrismaClient({ adapter });
+const redis = new Redis({
+  port: Number(process.env.REDIS_PORT) || 6379,
+  host: process.env.REDIS_HOST || '127.0.0.1',
+});
 
 async function clearDb() {
-  console.log('Clearing DB...');
+  console.log('Clearing DB and flushing Redis...');
+  await prisma.notifyRequest.deleteMany();
   await prisma.payment.deleteMany();
   await prisma.order.deleteMany();
   await prisma.token.deleteMany();
   await prisma.product.deleteMany();
   await prisma.user.deleteMany();
-  console.log('DB cleared.');
+  await redis.flushdb();
+  console.log('DB cleared and Redis flushed.');
 }
 
 async function signup() {
@@ -150,6 +157,7 @@ async function main() {
   await loadTest('warm list (already cached above)', '/product/', CONCURRENCY);
 
   await prisma.$disconnect();
+  redis.disconnect();
 }
 
 main().catch((err) => {

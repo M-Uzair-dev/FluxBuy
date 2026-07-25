@@ -46,12 +46,10 @@ import { RateLimitGuard } from './common/guards/rateLimit.guard';
   controllers: [AppController],
   providers: [
     AppService,
-    // Rate limiter temporarily disabled for load testing (single-IP test traffic
-    // can't simulate distinct clients). Re-enable before merging/deploying.
-    // {
-    //   provide: APP_GUARD,
-    //   useClass: RateLimitGuard,
-    // },
+    {
+      provide: APP_GUARD,
+      useClass: RateLimitGuard,
+    },
   ],
 })
 export class AppModule {}

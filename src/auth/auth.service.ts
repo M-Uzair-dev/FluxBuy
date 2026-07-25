@@ -2,7 +2,6 @@ import {
   ConflictException,
   Inject,
   Injectable,
-  Redirect,
   UnauthorizedException,
 } from '@nestjs/common';
 import { UserService } from '../user/user.service';

@@ -260,7 +260,6 @@ async function main() {
             idempotencyKey,
             cardDetails: {
               cardNumber: '4242424242424242',
-              cvc: 123,
               expireDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
             },
           });

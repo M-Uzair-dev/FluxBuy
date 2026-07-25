@@ -45,6 +45,7 @@ model User {
   products Product[]
   orders Order[]
   notifyRequests NotifyRequest[]
+  savedProducts SavedProduct[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt()
@@ -77,6 +78,7 @@ model Product {
 
   orders Order[]
   notifyRequests NotifyRequest[]
+  savedBy SavedProduct[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt()
@@ -120,6 +122,20 @@ model NotifyRequest {
 
   productId String
   product Product @relation(references: [id], fields: [productId])
+
+  @@unique([userId, productId])
+}
+
+model SavedProduct {
+  id String @id @default(uuid())
+
+  userId String
+  user User @relation(references: [id], fields: [userId])
+
+  productId String
+  product Product @relation(references: [id], fields: [productId])
+
+  createdAt DateTime @default(now())
 
   @@unique([userId, productId])
 }

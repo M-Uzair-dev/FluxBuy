@@ -35,7 +35,6 @@ export class OrderService {
     quantity: number,
     cardDetails: {
       cardNumber: string;
-      cvc: number;
       expireDate: Date;
     },
     idempotencyKey: string,
@@ -131,7 +130,7 @@ export class OrderService {
         });
       } catch (e) {
         await this.redis.incrby(stockKey, quantity);
-        console.log('Order creatin failed: ', e);
+        console.log('Order creation failed: ', e);
         throw e;
       }
 
@@ -151,6 +150,44 @@ export class OrderService {
       // on any case of error or success, we stop the watchdog renewal.
       clearInterval(intervalId);
     }
+  }
+
+  async getOrders(userId: string, page = 1, pageSize = 10) {
+    const [orders, total] = await this.prisma.$transaction([
+      this.prisma.order.findMany({
+        where: { userId },
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          product: {
+            select: { name: true, imageUrl: true },
+          },
+        },
+      }),
+      this.prisma.order.count({ where: { userId } }),
+    ]);
+
+    return {
+      orders,
+      page,
+      pageSize,
+      totalPages: Math.ceil(total / pageSize),
+      total,
+    };
+  }
+
+  async getOrderById(userId: string, orderId: string) {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, userId },
+      include: {
+        product: {
+          select: { name: true, imageUrl: true },
+        },
+      },
+    });
+    if (!order) throw new NotFoundException('Order not found!');
+    return order;
   }
 
   sleep(ms: number) {

@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   NotFoundException,
   Param,
@@ -39,7 +40,7 @@ export class ProductController {
   @UseInterceptors(CacheInterceptor)
   @Get('/')
   getProducts(@Query() data: GetProductsDto) {
-    return this.productService.getProducts(data.limit, data.next);
+    return this.productService.getProducts(data.limit, data.next, data.search);
   }
 
   @UseGuards(JwtGuard)
@@ -58,10 +59,31 @@ export class ProductController {
     );
   }
 
+  @UseGuards(JwtGuard)
+  @Get('/saved')
+  getSavedProducts(
+    @CurrentUserId() userId: string,
+    @Query() data: GetProductsDto,
+  ) {
+    return this.productService.getSavedProducts(userId, data.limit, data.next);
+  }
+
+  @UseGuards(JwtGuard)
+  @Post('/:id/save')
+  saveProduct(@CurrentUserId() userId: string, @Param('id') id: string) {
+    return this.productService.saveProduct(userId, id);
+  }
+
+  @UseGuards(JwtGuard)
+  @Delete('/:id/save')
+  unsaveProduct(@CurrentUserId() userId: string, @Param('id') id: string) {
+    return this.productService.unsaveProduct(userId, id);
+  }
+
   @UseInterceptors(CacheInterceptor)
   @Get('/:id')
-  getSingleProduct(@Param('id') id: string) {
-    const product = this.productService.getProductById(id);
+  async getSingleProduct(@Param('id') id: string) {
+    const product = await this.productService.getProductById(id);
     if (!product) throw new NotFoundException('Product not found!');
     return product;
   }

@@ -13,7 +13,7 @@ const REDIS_INCREMENT_LUA = `
 `;
 
 @Processor('order-cleanup')
-export class cleanupWorker extends WorkerHost {
+export class CleanupWorker extends WorkerHost {
   constructor(
     @InjectQueue('order-cleanup') private readonly cleanupQueue: Queue,
     private readonly prisma: PrismaService,

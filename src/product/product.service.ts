@@ -32,11 +32,19 @@ export class ProductService {
       },
     });
   }
-  async getProducts(pageSize = 10, cursor?: string) {
+  async getProducts(pageSize = 10, cursor?: string, search?: string) {
     const products = await this.prisma.product.findMany({
       take: pageSize + 1,
       cursor: cursor ? { id: cursor } : undefined,
       skip: cursor ? 1 : undefined,
+      where: search
+        ? {
+            OR: [
+              { name: { contains: search, mode: 'insensitive' } },
+              { description: { contains: search, mode: 'insensitive' } },
+            ],
+          }
+        : undefined,
       orderBy: {
         createdAt: 'desc',
       },
@@ -106,5 +114,64 @@ export class ProductService {
         imageUrl,
       },
     });
+  }
+  saveProduct(userId: string, productId: string) {
+    return this.prisma.savedProduct.create({
+      data: {
+        userId,
+        productId,
+      },
+    });
+  }
+  unsaveProduct(userId: string, productId: string) {
+    return this.prisma.savedProduct.delete({
+      where: {
+        userId_productId: {
+          userId,
+          productId,
+        },
+      },
+    });
+  }
+  async getSavedProducts(userId: string, pageSize = 10, cursor?: string) {
+    const saved = await this.prisma.savedProduct.findMany({
+      where: {
+        userId,
+      },
+      take: pageSize + 1,
+      cursor: cursor ? { id: cursor } : undefined,
+      skip: cursor ? 1 : undefined,
+      orderBy: {
+        createdAt: 'desc',
+      },
+      include: {
+        product: {
+          include: {
+            user: {
+              select: {
+                name: true,
+                pfp: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const hasNextPage = saved.length > pageSize;
+
+    if (!hasNextPage) {
+      return {
+        products: saved.map((s) => s.product),
+        nextCursor: null,
+      };
+    }
+
+    const nextItem = saved.pop();
+
+    return {
+      products: saved.map((s) => s.product),
+      nextCursor: nextItem!.id,
+    };
   }
 }
