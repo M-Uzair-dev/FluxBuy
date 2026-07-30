@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FluxBuy · Drop Sandbox</title>
+    <link rel="stylesheet" href="css/styles.css" />
+  </head>
+  <body>
+    <!-- Boot guard. Deliberately a classic inline script, not a module: module
+         scripts are blocked over file://, which is the exact failure this is here
+         to report. An inline classic script always runs, so it can still speak
+         when main.js cannot. -->
+    <div id="boot-error" class="boot-error" hidden>
+      <div class="boot-error-card">
+        <h2 id="boot-error-title">Cannot start</h2>
+        <div id="boot-error-body"></div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var box = document.getElementById('boot-error');
+        var title = document.getElementById('boot-error-title');
+        var body = document.getElementById('boot-error-body');
+
+        function fail(headline, html) {
+          title.textContent = headline;
+          body.innerHTML = html;
+          box.hidden = false;
+        }
+
+        if (location.protocol === 'file:') {
+          fail(
+            'This page must be served over HTTP',
+            '<p>You opened <code>index.html</code> directly from disk. The dashboard ' +
+              'is built from ES modules, and browsers refuse to load those from ' +
+              '<code>file://</code> — so none of its JavaScript ran, which is why no ' +
+              'button responds.</p>' +
+              '<p>Serve the folder instead, from the repo root:</p>' +
+              '<pre>npx serve frontend</pre><p>or</p>' +
+              '<pre>python -m http.server 5599 --directory frontend</pre>' +
+              '<p>Then open the URL it prints (e.g. <code>http://localhost:5599</code>).</p>',
+          );
+          return;
+        }
+
+        // Served over HTTP but the module still never booted — bad MIME type, a
+        // 404 on a module, or a syntax error. Say so instead of looking inert.
+        window.setTimeout(function () {
+          if (!window.__sandboxBooted) {
+            fail(
+              'The dashboard scripts did not load',
+              '<p>The page was served over HTTP but <code>js/main.js</code> never ' +
+                'finished starting, so the controls are not wired up.</p>' +
+                '<p>Open the browser console — a module 404, a wrong MIME type for ' +
+                '<code>.js</code>, or a syntax error will be reported there.</p>',
+            );
+          }
+        }, 2500);
+      })();
+    </script>
+
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <h1>FluxBuy · Drop Sandbox</h1>
+          <p class="brand-sub">
+            Concurrency visualiser for the drop-purchase pipeline
+          </p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <label class="api-field">
+          <span>API</span>
+          <input id="api-base" type="text" spellcheck="false" />
+        </label>
+        <span id="conn" class="pill pill-idle">checking…</span>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" hidden></div>
+
+    <section class="controls" aria-label="Run controls">
+      <div class="control-card">
+        <div class="control-head"><span class="step">1</span> Buyer pool</div>
+        <div class="control-row">
+          <label class="field">
+            Buyers
+            <input id="buyer-count" type="number" min="1" max="2000" value="400" />
+          </label>
+          <button id="arm-pool" class="btn">Arm pool</button>
+        </div>
+        <p id="pool-status" class="control-status">Not armed</p>
+      </div>
+
+      <div class="control-card">
+        <div class="control-head"><span class="step">2</span> Drop</div>
+        <div class="control-row">
+          <label class="field">
+            Stock
+            <input id="drop-stock" type="number" min="1" value="400" />
+          </label>
+          <label class="field">
+            Arm
+            <input id="drop-arm" type="number" min="1" max="120" value="6" />
+          </label>
+          <button id="create-drop" class="btn">Create drop</button>
+        </div>
+        <div class="control-row control-row-observe">
+          <label class="field field-wide">
+            or observe product id
+            <input
+              id="observe-id"
+              type="text"
+              spellcheck="false"
+              placeholder="paste a productId from a load-test run"
+            />
+          </label>
+          <button id="observe" class="btn btn-ghost btn-sm">Observe</button>
+        </div>
+        <p id="drop-status" class="control-status">No drop</p>
+      </div>
+
+      <div class="control-card control-card-fire">
+        <div class="control-head"><span class="step">3</span> Fire</div>
+        <div class="control-row">
+          <label class="field">
+            Concurrent
+            <input
+              id="burst-concurrency"
+              type="number"
+              min="1"
+              max="50"
+              value="5"
+              title="How many order requests stay in flight at once. Keep this below 6 — browsers allow only 6 connections per origin over HTTP/1.1, and if the burst uses them all, the snapshot poll starves and the pipeline appears to freeze after Reserved."
+            />
+          </label>
+          <button id="fire" class="btn btn-fire" disabled>Fire buyers</button>
+          <button
+            id="replay"
+            class="btn btn-ghost"
+            disabled
+            title="Re-send one buyer's request with the same idempotency key. The backend should return the original order, not create a second one."
+          >
+            Replay duplicate
+          </button>
+        </div>
+        <p id="fire-status" class="control-status">
+          Arm a pool and create a drop first
+        </p>
+      </div>
+    </section>
+
+    <section class="hero" aria-label="Live metrics">
+      <div class="panel panel-stock">
+        <div class="panel-label">
+          Redis stock
+          <span
+            class="hint"
+            title="stock:<productId> in Redis — the live source of truth. Postgres lags by up to 60s by design."
+            >source of truth</span
+          >
+        </div>
+        <div id="stock-value" class="stock-value">—</div>
+        <div class="stock-bar"><i id="stock-bar-fill"></i></div>
+        <div id="stock-sub" class="panel-sub">Postgres projection: —</div>
+      </div>
+
+      <div class="panel panel-assert" id="assert-panel">
+        <div class="panel-label">Conservation invariant</div>
+        <div id="assert-value" class="assert-value">—</div>
+        <div id="assert-detail" class="panel-sub">
+          Redis stock + reserved units must never drift
+        </div>
+      </div>
+
+      <div class="panel panel-metrics">
+        <div class="metric">
+          <span class="metric-label">Fired</span>
+          <b id="m-fired">0</b>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Resolved/s</span>
+          <b id="m-rps">0</b>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Latency p50</span>
+          <b id="m-p50">—</b>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Latency p95</span>
+          <b id="m-p95">—</b>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Pay queue</span>
+          <b id="m-queue">0</b>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Oversold</span>
+          <b id="m-oversold">0</b>
+        </div>
+      </div>
+    </section>
+
+    <section class="pipeline" aria-label="Order pipeline">
+      <div class="pipeline-head">
+        <h2>Pipeline</h2>
+        <p class="pipeline-note">
+          Each dot is one buyer. Lock acquisition and the Lua stock reservation
+          happen <em>inside</em> the in-flight window — they aren't separately
+          observable from outside the request, so they get no fake lane.
+        </p>
+      </div>
+      <div class="lanes" id="flow-lanes"></div>
+      <div class="lanes lanes-terminal" id="terminal-lanes"></div>
+    </section>
+
+    <section class="feed" aria-label="Event feed">
+      <div class="feed-head">
+        <h2>Event feed</h2>
+        <button id="clear-log" class="btn btn-ghost btn-sm">Clear</button>
+      </div>
+      <ol id="log" class="log"></ol>
+    </section>
+
+    <script type="module" src="js/main.js"></script>
+  </body>
+</html>

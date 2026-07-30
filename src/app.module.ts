@@ -16,6 +16,7 @@ import { ProductModule } from './product/product.module';
 import { OrderModule } from './order/order.module';
 import { GuardModule } from './common/guards/guard.module';
 import { RateLimitGuard } from './common/guards/rateLimit.guard';
+import { SandboxModule } from './sandbox/sandbox.module';
 
 @Module({
   imports: [
@@ -42,6 +43,11 @@ import { RateLimitGuard } from './common/guards/rateLimit.guard';
     ProductModule,
     OrderModule,
     GuardModule,
+    // Sandbox/load-testing routes. Read at class-definition time, which is safe
+    // because ConfigModule.forRoot() above has already run and loaded .env into
+    // process.env — the array is evaluated top to bottom. When the flag isn't
+    // 'true' the module is never imported, so /sandbox/* simply doesn't exist.
+    ...(process.env.SANDBOX_ENABLED === 'true' ? [SandboxModule] : []),
   ],
   controllers: [AppController],
   providers: [

@@ -8,6 +8,18 @@ import { PrismaExceptionFilter } from './common/filters/PrismaExceptionFilter';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
+
+  // The frontend is served from a different origin, so CORS is required.
+  // CORS_ORIGINS is a comma-separated allowlist; when unset we reflect the
+  // request origin, which is fine for local dev. Auth is bearer-token only
+  // (no cookies), so credentials are deliberately not enabled.
+  const corsOrigins = process.env.CORS_ORIGINS?.split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  app.enableCors({
+    origin: corsOrigins?.length ? corsOrigins : true,
+  });
+
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,

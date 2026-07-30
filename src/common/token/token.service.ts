@@ -22,14 +22,8 @@ export class TokenService {
     return this.jwt.verify(token);
   }
 
-  async generateTokens(
-    id: string,
-    tx: Prisma.TransactionClient = this.prisma,
-  ): Promise<{
-    accessToken: string;
-    refreshToken: string;
-  }> {
-    const accessToken = this.jwt.sign(
+  generateAccessToken(id: string): string {
+    return this.jwt.sign(
       {
         sub: id,
         type: 'access',
@@ -38,6 +32,16 @@ export class TokenService {
         expiresIn: '15m',
       },
     );
+  }
+
+  async generateTokens(
+    id: string,
+    tx: Prisma.TransactionClient = this.prisma,
+  ): Promise<{
+    accessToken: string;
+    refreshToken: string;
+  }> {
+    const accessToken = this.generateAccessToken(id);
 
     const refreshToken = this.jwt.sign(
       {

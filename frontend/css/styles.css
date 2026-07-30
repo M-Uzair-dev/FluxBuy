@@ -1,0 +1,921 @@
+/* FluxBuy Drop Sandbox — dark control-panel styling.
+   Only `transform` and `opacity` are ever animated on dots, so a thousand of
+   them stay on the compositor instead of triggering layout. */
+
+:root {
+  --bg: #0a0c10;
+  --panel: #12151c;
+  --panel-2: #171b24;
+  --panel-3: #1d2230;
+  --border: #232936;
+  --border-bright: #313a4d;
+  --text: #e5e9f0;
+  --muted: #8b94a7;
+  --muted-dim: #5d667a;
+
+  --fired: #4a5568;
+  --inflight: #3b82f6;
+  --reserved: #a855f7;
+  --charging: #f59e0b;
+  --paid: #22c55e;
+  --declined: #ef4444;
+  --swept: #64748b;
+  --rejected: #f97316;
+
+  --dot-size: 10px;
+  --dot-move: 460ms;
+  --ease-flip: cubic-bezier(0.22, 0.72, 0.24, 1);
+
+  --radius: 10px;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background:
+    radial-gradient(1200px 600px at 20% -10%, #141a26 0%, transparent 60%),
+    var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
+    Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  min-height: 100vh;
+  padding: 0 22px 40px;
+}
+
+h1,
+h2 {
+  margin: 0;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+}
+
+h1 {
+  font-size: 16px;
+}
+
+h2 {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--muted);
+}
+
+/* ── Topbar ─────────────────────────────────────────────────────────────── */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 18px 0 16px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+
+.brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: linear-gradient(140deg, var(--inflight), var(--reserved));
+  box-shadow: 0 0 22px rgba(59, 130, 246, 0.35);
+  flex: none;
+}
+
+.brand-sub {
+  margin: 1px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.api-field {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.api-field input {
+  width: 210px;
+  font-family: var(--mono);
+  font-size: 12px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+input {
+  background: var(--panel-3);
+  border: 1px solid var(--border-bright);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 6px 9px;
+  font-size: 13px;
+  font-family: inherit;
+}
+
+input:focus-visible {
+  outline: 2px solid var(--inflight);
+  outline-offset: 1px;
+}
+
+.pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-bright);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.pill-ok {
+  color: var(--paid);
+  border-color: rgba(34, 197, 94, 0.4);
+  background: rgba(34, 197, 94, 0.1);
+}
+
+.pill-bad {
+  color: var(--declined);
+  border-color: rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.pill-idle {
+  color: var(--muted);
+}
+
+/* ── Boot guard ─────────────────────────────────────────────────────────────
+   Covers the page: when the modules didn't load, nothing behind this works, so
+   showing the UI would only invite clicking dead controls. */
+
+.boot-error {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(6, 8, 12, 0.94);
+}
+
+/* Required, not redundant: the `hidden` attribute hides via a UA-stylesheet
+   `display: none`, which the author-level `display: grid` above outranks. Without
+   this the overlay renders permanently and — being fixed and full-bleed —
+   silently swallows every click on the page. */
+.boot-error[hidden] {
+  display: none;
+}
+
+.boot-error-card {
+  max-width: 620px;
+  background: var(--panel-2);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  border-radius: var(--radius);
+  padding: 22px 24px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
+}
+
+.boot-error-card h2 {
+  font-size: 17px;
+  text-transform: none;
+  letter-spacing: -0.01em;
+  color: #fca5a5;
+  margin-bottom: 12px;
+}
+
+.boot-error-card p {
+  margin: 0 0 11px;
+  color: var(--text);
+  font-size: 13.5px;
+}
+
+.boot-error-card pre {
+  margin: 0 0 11px;
+  padding: 10px 12px;
+  background: #0b0e14;
+  border: 1px solid var(--border-bright);
+  border-radius: 7px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: #a5d6ff;
+  overflow-x: auto;
+}
+
+.boot-error-card code {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  background: rgba(0, 0, 0, 0.35);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+/* ── Banner ─────────────────────────────────────────────────────────────── */
+
+.banner {
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: #ffd9d9;
+  border-radius: var(--radius);
+  padding: 11px 14px;
+  margin-bottom: 18px;
+  font-size: 13px;
+}
+
+/* Belt and braces: .banner sets no `display`, so `hidden` works today — but this
+   makes it immune to someone later adding one, which is exactly how the
+   .boot-error overlay ended up permanently visible. */
+.banner[hidden] {
+  display: none;
+}
+
+.banner code {
+  font-family: var(--mono);
+  background: rgba(0, 0, 0, 0.3);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+/* ── Controls ───────────────────────────────────────────────────────────── */
+
+.controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(285px, 1fr));
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.control-card {
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px;
+}
+
+.control-card-fire {
+  border-color: var(--border-bright);
+}
+
+.control-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--muted);
+  margin-bottom: 12px;
+}
+
+.step {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: var(--panel-3);
+  border: 1px solid var(--border-bright);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.control-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.field input {
+  width: 92px;
+}
+
+.field-wide {
+  flex: 1;
+  min-width: 150px;
+}
+
+.field-wide input {
+  width: 100%;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.control-row-observe {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.control-status {
+  margin: 11px 0 0;
+  font-size: 12px;
+  color: var(--muted-dim);
+  min-height: 17px;
+}
+
+.control-status.is-ok {
+  color: var(--paid);
+}
+
+.control-status.is-warn {
+  color: var(--charging);
+}
+
+.control-status.is-bad {
+  color: var(--declined);
+}
+
+/* ── Buttons ────────────────────────────────────────────────────────────── */
+
+.btn {
+  background: var(--panel-3);
+  border: 1px solid var(--border-bright);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 560;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, transform 90ms ease;
+}
+
+.btn:hover:not(:disabled) {
+  background: #262d3d;
+  border-color: #3f4a61;
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.btn-sm {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.btn-ghost {
+  background: transparent;
+}
+
+.btn-fire {
+  background: linear-gradient(180deg, #2563eb, #1d4ed8);
+  border-color: #3b82f6;
+  font-weight: 650;
+  min-width: 132px;
+}
+
+.btn-fire:hover:not(:disabled) {
+  background: linear-gradient(180deg, #3b82f6, #2563eb);
+  border-color: #60a5fa;
+}
+
+.btn-fire.is-armed {
+  animation: ready-pulse 1.9s ease-in-out infinite;
+}
+
+@keyframes ready-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.5);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(59, 130, 246, 0);
+  }
+}
+
+/* ── Hero panels ────────────────────────────────────────────────────────── */
+
+.hero {
+  display: grid;
+  grid-template-columns: minmax(230px, 0.9fr) minmax(230px, 1fr) minmax(300px, 1.5fr);
+  gap: 14px;
+  margin-bottom: 20px;
+}
+
+.panel {
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 15px;
+}
+
+.panel-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--muted);
+  margin-bottom: 9px;
+}
+
+.hint {
+  font-size: 9px;
+  letter-spacing: 0.05em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--panel-3);
+  border: 1px solid var(--border-bright);
+  color: var(--muted-dim);
+  cursor: help;
+}
+
+.panel-sub {
+  margin: 9px 0 0;
+  font-size: 12px;
+  color: var(--muted-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.stock-value {
+  font-family: var(--mono);
+  font-size: 46px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.stock-value .of {
+  font-size: 17px;
+  color: var(--muted-dim);
+  font-weight: 500;
+}
+
+.stock-bar {
+  margin-top: 11px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--panel-3);
+  overflow: hidden;
+}
+
+.stock-bar i {
+  display: block;
+  height: 100%;
+  width: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--paid), #4ade80);
+  transform-origin: left center;
+  /* Starts empty — a full bar before any data has arrived reads as "full stock". */
+  transform: scaleX(0);
+  transition: transform 420ms var(--ease-flip), background 300ms ease;
+}
+
+.stock-bar.is-low i {
+  background: linear-gradient(90deg, var(--charging), #fbbf24);
+}
+
+.stock-bar.is-empty i {
+  background: linear-gradient(90deg, var(--declined), #f87171);
+}
+
+.assert-value {
+  font-family: var(--mono);
+  font-size: 20px;
+  font-weight: 650;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.panel-assert.is-ok {
+  border-color: rgba(34, 197, 94, 0.42);
+  box-shadow: inset 0 0 34px rgba(34, 197, 94, 0.08);
+}
+
+.panel-assert.is-ok .assert-value {
+  color: var(--paid);
+}
+
+.panel-assert.is-bad {
+  border-color: rgba(239, 68, 68, 0.55);
+  box-shadow: inset 0 0 34px rgba(239, 68, 68, 0.12);
+  animation: alarm 900ms ease-in-out infinite;
+}
+
+.panel-assert.is-bad .assert-value {
+  color: var(--declined);
+}
+
+@keyframes alarm {
+  0%,
+  100% {
+    border-color: rgba(239, 68, 68, 0.55);
+  }
+  50% {
+    border-color: rgba(239, 68, 68, 1);
+  }
+}
+
+.panel-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 11px 15px;
+  align-content: center;
+}
+
+.metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.metric-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted-dim);
+}
+
+.metric b {
+  font-family: var(--mono);
+  font-size: 19px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.metric b.is-bad {
+  color: var(--declined);
+}
+
+/* ── Pipeline ───────────────────────────────────────────────────────────── */
+
+.pipeline {
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  margin-bottom: 18px;
+}
+
+.pipeline-head {
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+
+.pipeline-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted-dim);
+  max-width: 74ch;
+}
+
+.lanes {
+  display: grid;
+  grid-template-columns: repeat(var(--lane-count, 4), 1fr);
+  gap: 10px;
+}
+
+.lanes-terminal {
+  margin-top: 10px;
+}
+
+.lane {
+  position: relative;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px;
+  min-height: 148px;
+  display: flex;
+  flex-direction: column;
+  transition: box-shadow 320ms ease, border-color 320ms ease;
+}
+
+.lanes-terminal .lane {
+  min-height: 112px;
+}
+
+/* Queue pressure: JS sets --pressure (0..1) on the charging/reserved lanes. */
+.lane[data-pressure] {
+  box-shadow: inset 0 0 calc(var(--pressure, 0) * 60px)
+    rgba(245, 158, 11, calc(var(--pressure, 0) * 0.32));
+  border-color: rgba(245, 158, 11, calc(var(--pressure, 0) * 0.55));
+}
+
+.lane-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--border);
+}
+
+.lane-name {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lane-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: none;
+}
+
+.lane-count {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.lane-sub {
+  font-size: 10px;
+  color: var(--muted-dim);
+  margin: -3px 0 7px;
+}
+
+.lane-dots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  align-content: flex-start;
+  flex: 1;
+  overflow: hidden;
+}
+
+.lane.is-receiving .lane-head {
+  border-bottom-color: var(--border-bright);
+}
+
+.lane.is-receiving .lane-count {
+  animation: count-bump 300ms var(--ease-flip);
+}
+
+@keyframes count-bump {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.16);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* ── Dots ───────────────────────────────────────────────────────────────── */
+
+.dot {
+  width: var(--dot-size);
+  height: var(--dot-size);
+  border-radius: 50%;
+  flex: none;
+  background: var(--fired);
+  will-change: transform;
+  animation: dot-in 260ms var(--ease-flip) backwards;
+}
+
+@keyframes dot-in {
+  from {
+    transform: scale(0.2);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.dot[data-state="fired"] {
+  background: var(--fired);
+}
+
+.dot[data-state="inflight"] {
+  background: var(--inflight);
+  box-shadow: 0 0 7px rgba(59, 130, 246, 0.75);
+  animation: dot-in 260ms var(--ease-flip) backwards,
+    inflight-throb 1s ease-in-out infinite;
+}
+
+@keyframes inflight-throb {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+
+.dot[data-state="reserved"] {
+  background: var(--reserved);
+  box-shadow: 0 0 6px rgba(168, 85, 247, 0.6);
+}
+
+.dot[data-state="charging"] {
+  background: var(--charging);
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.65);
+}
+
+.dot[data-state="paid"] {
+  background: var(--paid);
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.6);
+}
+
+.dot[data-state="declined"] {
+  background: var(--declined);
+}
+
+.dot[data-state="rejected"] {
+  background: var(--rejected);
+}
+
+/* The cleanup-worker sweep — a FAILED order with no Payment row. Given its own
+   look because it is the subtlest correctness property in the whole system. */
+.dot[data-state="swept"] {
+  background: var(--swept);
+  border: 1px solid #94a3b8;
+  animation: swept-wipe 620ms var(--ease-flip);
+}
+
+@keyframes swept-wipe {
+  0% {
+    transform: translateX(-13px) scale(1.5);
+    opacity: 0;
+    background: #cbd5e1;
+  }
+  55% {
+    opacity: 1;
+    background: #cbd5e1;
+  }
+  100% {
+    transform: none;
+    opacity: 1;
+    background: var(--swept);
+  }
+}
+
+/* External dots — orders the dashboard did not fire, i.e. traffic from a load
+   test script. Hollow so script-driven runs are visually distinguishable. */
+.dot.is-external {
+  box-shadow: none;
+  background: transparent !important;
+  border: 2px solid var(--fired);
+}
+
+.dot.is-external[data-state="reserved"] {
+  border-color: var(--reserved);
+}
+.dot.is-external[data-state="charging"] {
+  border-color: var(--charging);
+}
+.dot.is-external[data-state="paid"] {
+  border-color: var(--paid);
+}
+.dot.is-external[data-state="declined"] {
+  border-color: var(--declined);
+}
+.dot.is-external[data-state="swept"] {
+  border-color: #94a3b8;
+}
+
+/* ── Feed ───────────────────────────────────────────────────────────────── */
+
+.feed {
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 15px;
+}
+
+.feed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 230px;
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.log li {
+  display: flex;
+  gap: 10px;
+  padding: 4px 0;
+  border-bottom: 1px solid rgba(35, 41, 54, 0.55);
+  animation: log-in 240ms ease;
+}
+
+@keyframes log-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.log-time {
+  color: var(--muted-dim);
+  flex: none;
+}
+
+.log-msg {
+  color: var(--text);
+}
+
+.log li[data-kind="good"] .log-msg {
+  color: var(--paid);
+}
+.log li[data-kind="warn"] .log-msg {
+  color: var(--charging);
+}
+.log li[data-kind="bad"] .log-msg {
+  color: var(--declined);
+}
+.log li[data-kind="sweep"] .log-msg {
+  color: #cbd5e1;
+}
+
+/* ── Responsive-ish fallback (desktop tool, but don't break outright) ────── */
+
+/* Keep the 4-across pipeline on normal laptop widths — collapsing it early loses
+   the left-to-right flow that the whole layout is built around. */
+@media (max-width: 900px) {
+  .hero {
+    grid-template-columns: 1fr 1fr;
+  }
+  .panel-metrics {
+    grid-column: 1 / -1;
+  }
+  .lanes {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+/* ── Reduced motion ─────────────────────────────────────────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

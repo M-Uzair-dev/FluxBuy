@@ -6,7 +6,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { PaymentService } from '../../payment/payment.service';
 
 @Processor('payment', {
-  concurrency: 10,
+  concurrency: 30,
 })
 export class PaymentWorker extends WorkerHost {
   constructor(
