@@ -10,6 +10,7 @@ import { Redis } from 'ioredis';
         new Redis({
           port: Number(process.env.REDIS_PORT) || 6379,
           host: process.env.REDIS_HOST || '127.0.0.1',
+          tls: process.env.REDIS_TLS === 'true' ? {} : undefined,
         }),
     },
   ],

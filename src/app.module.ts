@@ -28,6 +28,7 @@ import { SandboxModule } from './sandbox/sandbox.module';
       connection: {
         host: process.env.REDIS_HOST || 'localhost',
         port: Number(process.env.REDIS_PORT) || 6379,
+        tls: process.env.REDIS_TLS === 'true' ? {} : undefined,
       },
     }),
 

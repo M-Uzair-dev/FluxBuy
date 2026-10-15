@@ -1,6 +1,12 @@
-node_modules 
-dockerfile
-docker-compose.yaml
-.env*
-dist 
+**/node_modules
+dist
+coverage
 .git
+.github
+.env*
+Dockerfile
+docker-compose.yaml
+frontend
+scripts
+test
+*.md

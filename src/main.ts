@@ -5,10 +5,11 @@ import { ValidationError } from 'class-validator';
 import { ResponseInterceptor } from './common/interceptors/response.interceptor';
 import { GlobalExceptionFilter } from './common/filters/globalExceptionFilter';
 import { PrismaExceptionFilter } from './common/filters/PrismaExceptionFilter';
+import { NestExpressApplication } from '@nestjs/platform-express';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
-
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  app.set('trust proxy', 1);
   // The frontend is served from a different origin, so CORS is required.
   // CORS_ORIGINS is a comma-separated allowlist; when unset we reflect the
   // request origin, which is fine for local dev. Auth is bearer-token only
