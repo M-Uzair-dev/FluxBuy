@@ -6,6 +6,8 @@
 
 A drop/flash-sale marketplace backend. Sellers list a product with a fixed quantity and a scheduled drop time. The moment it hits, the product is buyable by everyone at once. The interesting part isn't the CRUD around that — it's making sure that when a stampede of buyers hits a small stock number against a slow, unreliable payment provider, nothing gets oversold, nobody gets double-charged, and stock never silently vanishes if a worker dies mid-charge.
 
+[Case study](https://uzairmanan.com/work/fluxbuy.html) · [The race condition between two BullMQ workers](https://uzairmanan.com/blog/fluxbuy-two-workers-one-order.html)
+
 ## What is FLuxBuy?
 
 Most CRUD backends never have to deal with this for real:
